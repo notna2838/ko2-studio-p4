@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -22,12 +25,26 @@ jobs:
       - name: Select Waveshare 7B board and build (${{ matrix.profile }})
         shell: bash
         run: |
+          set -o pipefail
           source /opt/esp/idf/export.sh
           python -m pip install --upgrade esp-bmgr-assist
           idf.py bmgr -b esp32_p4_wifi6_touch_lcd_7b
-          SDKCONFIG_DEFAULTS="sdkconfig.defaults;config/esp32p4_${{ matrix.profile }}.defaults" idf.py set-target esp32p4
-          idf.py build
-          idf.py merge-bin -o "ko2_studio_p4_${{ matrix.profile }}_merged.bin"
+          run_step() {
+            local log="/tmp/idf_step.log"
+            if ! "$@" 2>&1 | tee "$log"; then
+              local tail_err
+              tail_err=$(grep -E "error:|CMake Error|FAILED:|fatal error|Could not|ERROR" "$log" | tail -n 20 | tr '\n' ' ')
+              if [ -z "$tail_err" ]; then
+                tail_err=$(tail -n 20 "$log" | tr '\n' ' ')
+              fi
+              echo "::error::Build failed in '$*': $tail_err"
+              exit 1
+            fi
+          }
+          export SDKCONFIG_DEFAULTS="sdkconfig.defaults;config/esp32p4_${{ matrix.profile }}.defaults"
+          run_step idf.py set-target esp32p4
+          run_step idf.py build
+          run_step idf.py merge-bin -o "ko2_studio_p4_${{ matrix.profile }}_merged.bin"
 
       - name: Upload firmware artifact (${{ matrix.profile }})
         uses: actions/upload-artifact@v4
@@ -38,3 +55,30 @@ jobs:
             build/ko2_studio_p4.bin
             build/bootloader/bootloader.bin
             build/partition_table/partition-table.bin
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download rev3_x artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ko2-studio-p4-rev3_x
+          path: release_assets
+
+      - name: Download rev1_3 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ko2-studio-p4-rev1_3
+          path: release_assets
+
+      - name: Publish latest firmware binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: KO2 Studio P4 (Latest CI Build)
+          prerelease: true
+          files: |
+            release_assets/ko2_studio_p4_rev3_x_merged.bin
+            release_assets/ko2_studio_p4_rev1_3_merged.bin

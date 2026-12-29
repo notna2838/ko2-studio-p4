@@ -31,7 +31,6 @@ idf_component_register(
         fatfs
         nvs_flash
         esp_wifi
-        esp_wifi_remote
         esp_netif
         esp_event
         esp_http_server

@@ -3,5 +3,11 @@ dependencies:
   espressif/esp_lvgl_adapter: "==0.6.4"
   lvgl/lvgl: "==9.5.0"
   waveshare/waveshare_boards: "==0.3.9"
-  espressif/esp_hosted: "*"
-  espressif/esp_wifi_remote: "*"
+  espressif/esp_wifi_remote:
+    version: "*"
+    rules:
+      - if: "target == esp32p4"
+  espressif/esp_hosted:
+    version: "*"
+    rules:
+      - if: "target == esp32p4"
