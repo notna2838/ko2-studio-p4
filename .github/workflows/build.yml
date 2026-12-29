@@ -33,7 +33,7 @@ jobs:
             local log="/tmp/idf_step.log"
             if ! "$@" 2>&1 | tee "$log"; then
               local tail_err
-              tail_err=$(tail -n 35 "$log" | tr '\n' ' ')
+              tail_err=$(grep -v -E '^[[:space:]]*ccache |^\[[0-9]+/[0-9]+\] Building |^\[[0-9]+/[0-9]+\] Linking ' "$log" | tail -n 30 | tr '\n' ' ')
               echo "::error::Build failed in '$*': $tail_err"
               exit 1
             fi

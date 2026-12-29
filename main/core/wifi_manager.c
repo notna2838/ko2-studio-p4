@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -30,7 +31,6 @@ static wifi_mgr_status_t s_status;
 static httpd_handle_t s_httpd = NULL;
 static bool s_wifi_started = false;
 static bool s_sync_busy = false;
-static esp_netif_t *s_sta_netif = NULL;
 
 static void url_decode(char *dst, const char *src, size_t dst_len)
 {
@@ -309,7 +309,7 @@ static bool download_url_to_file(const char *url, const char *dst_path)
 
     bool ok = false;
     if (esp_http_client_open(cli, 0) == ESP_OK) {
-        int content_len = esp_http_client_fetch_headers(cli);
+        int64_t content_len = esp_http_client_fetch_headers(cli);
         int code = esp_http_client_get_status_code(cli);
         if (code == 200 && content_len >= 0) {
             FILE *f = fopen(dst_path, "wb");
@@ -488,7 +488,7 @@ static void wifi_init_task(void *arg)
         goto fail;
     }
 
-    s_sta_netif = esp_netif_create_default_wifi_sta();
+    (void)esp_netif_create_default_wifi_sta();
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     err = esp_wifi_init(&cfg);
     if (err != ESP_OK) {
