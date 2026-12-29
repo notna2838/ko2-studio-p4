@@ -23,7 +23,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "mbedtls/base64.h"
 #include "nvs.h"
 
 static const char *TAG = "app_ai_art";
@@ -516,6 +515,42 @@ static void url_encode_prompt(const char *in, char *out, size_t cap)
     out[j] = '\0';
 }
 
+static size_t b64_decode(const char *src, size_t len, uint8_t *dst, size_t dst_cap)
+{
+    static const int8_t T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t out = 0;
+    for (size_t i = 0; i < len && out < dst_cap; i++) {
+        int8_t v = T[(unsigned char)src[i]];
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            dst[out++] = (uint8_t)((acc >> bits) & 0xFFU);
+        }
+    }
+    return out;
+}
+
 static bool load_gemini_key(char *out, size_t cap)
 {
     out[0] = '\0';
@@ -587,7 +622,8 @@ static void cloud_gen_task(void *arg)
                                     size_t dec_cap = (b64len * 3) / 4 + 16;
                                     jpg_data = (uint8_t *)heap_caps_malloc(dec_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
                                     if (jpg_data) {
-                                        if (mbedtls_base64_decode(jpg_data, dec_cap, &jpg_len, (const unsigned char *)dp, b64len) != 0) {
+                                        jpg_len = b64_decode(dp, b64len, jpg_data, dec_cap);
+                                        if (jpg_len < 64) {
                                             free(jpg_data); jpg_data = NULL; jpg_len = 0;
                                         }
                                     }

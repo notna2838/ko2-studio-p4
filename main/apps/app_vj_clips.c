@@ -16,8 +16,6 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 
-static const char *TAG = "app_vj_clips";
-
 #define VJ_LOW_W         256
 #define VJ_LOW_H         135
 #define VJ_LOW_BYTES     (VJ_LOW_W * VJ_LOW_H * 2)   /* 69,120 B (multiple of 128) */

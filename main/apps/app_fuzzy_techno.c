@@ -1,6 +1,7 @@
 #include "app_registry.h"
 #include "ui_theme.h"
 #include "core/fuzzy_engine.h"
+#include "core/sd_storage.h"
 
 #include <math.h>
 #include <stdio.h>
