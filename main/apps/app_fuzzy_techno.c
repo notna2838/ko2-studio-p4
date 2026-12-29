@@ -261,14 +261,16 @@ static void sync_timer_cb(lv_timer_t *t)
             lv_label_set_text(lv_obj_get_child(s_btn_fxcc, 0), st.send_fx_cc ? "FX CC:ON" : "FX CC:OFF");
         }
     }
-    if (f || st.tx_notes != s_prev.tx_notes) {
+    if (f || st.tx_notes != s_prev.tx_notes || (now % 400) < 80) {
         if (s_lbl_status) {
-            bool midi_ok = usb_midi_is_connected();
-            char sb[96];
-            if (midi_ok) {
-                snprintf(sb, sizeof(sb), "EP-133 MIDI OK  |  TX: %u notes  |  Last: N%u v%u",
-                         (unsigned)st.tx_notes, (unsigned)st.last_note, (unsigned)st.last_vel);
-                lv_obj_set_style_text_color(s_lbl_status, lv_color_hex(UI_ACCENT_SETUP), LV_PART_MAIN);
+            usb_midi_status_t ms = { 0 };
+            usb_midi_get_status(&ms);
+            char sb[112];
+            if (ms.connected) {
+                snprintf(sb, sizeof(sb), "USB TX:%u RX:%u ERR:%u | Note:%u (Ch%u)",
+                         (unsigned)ms.tx_packets, (unsigned)ms.rx_packets, (unsigned)ms.tx_errors,
+                         (unsigned)st.last_note, (unsigned)(ms.last_rx_ch + 1));
+                lv_obj_set_style_text_color(s_lbl_status, lv_color_hex(ms.tx_errors ? UI_ACCENT_PHOTO : UI_ACCENT_SETUP), LV_PART_MAIN);
             } else {
                 snprintf(sb, sizeof(sb), "EP-133 NOT DETECTED ON USB-A!  (TX: %u internal)",
                          (unsigned)st.tx_notes);

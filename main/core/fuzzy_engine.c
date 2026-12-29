@@ -74,11 +74,12 @@ static void sched_off_locked(uint8_t note, int64_t off_us)
 
 static void flush_offs_locked(int64_t now_us)
 {
+    uint8_t ch = usb_midi_get_target_channel();
     for (int i = 0; i < F_MAX_OFFS; i++) {
         if (s_offs[i].active && now_us >= s_offs[i].off_us) {
             uint8_t n = s_offs[i].note;
             s_offs[i].active = false;
-            usb_midi_send_note_off(0, n);
+            usb_midi_send_note_off(ch, n);
         }
     }
 }
@@ -106,7 +107,7 @@ static void fire_fuzzy_hit_locked(uint8_t g, uint8_t pad, uint8_t vel, uint16_t 
     if (vel > 127) vel = 127;
 
     uint8_t note = ko2_pad_to_midi_note(g, pad);
-    usb_midi_send_note_on(0, note, vel);
+    usb_midi_send_note_on(usb_midi_get_target_channel(), note, vel);
     sched_off_locked(note, now_us + 70000LL);
     s_st.grp_flash_ms[g] = now_ms();
     s_st.last_note = note;
@@ -498,18 +499,21 @@ void fuzzy_engine_trigger_group(uint8_t grp)
         { 10, 7, 8, 9 },  /* Group C: Synth / Acid stabs */
         { 10, 11, 7, 8 }, /* Group D: Atmos / FX */
     };
+    uint8_t ch = usb_midi_get_target_channel();
     xSemaphoreTake(s_mux, portMAX_DELAY);
     uint8_t pad = HIT_PADS[grp][s_trig_rr[grp]++ & 3U];
     uint8_t note = ko2_pad_to_midi_note(grp, pad);
     s_trig_last_note[grp] = note;
     int64_t now_us = esp_timer_get_time();
-    usb_midi_send_note_on(0, note, 122);
+    usb_midi_send_note_on(ch, note, 122);
     if (s_st.is_playing) sched_off_locked(note, now_us + 90000LL);
     s_st.grp_flash_ms[grp] = now_ms();
     s_st.last_note = note;
     s_st.last_vel = 122;
     s_st.tx_notes++;
     xSemaphoreGive(s_mux);
+
+    ESP_LOGI(TAG, "Fuzzy manual trigger grp=%u pad=%u -> ch=%u note=%u", (unsigned)grp, (unsigned)pad, (unsigned)(ch + 1), (unsigned)note);
 
     usb_midi_event_t evt = {
         .type = MIDI_EVT_NOTE_ON,
@@ -529,7 +533,7 @@ void fuzzy_engine_release_group(uint8_t grp)
     uint8_t note = s_trig_last_note[grp];
     s_trig_last_note[grp] = 0;
     xSemaphoreGive(s_mux);
-    if (note > 0) usb_midi_send_note_off(0, note);
+    if (note > 0) usb_midi_send_note_off(usb_midi_get_target_channel(), note);
 }
 
 void fuzzy_engine_toggle_evolve(void)

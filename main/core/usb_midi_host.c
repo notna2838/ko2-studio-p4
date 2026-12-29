@@ -80,6 +80,8 @@ static uint16_t s_sysex_req_id = 0x300;
 
 static volatile uint32_t s_rx_packets = 0;
 static volatile uint32_t s_tx_packets = 0;
+static volatile uint32_t s_tx_errors = 0;
+static volatile uint8_t s_last_rx_ch = 0;
 static volatile uint8_t s_last_note = 0;
 static volatile uint8_t s_last_vel = 0;
 static volatile uint8_t s_last_cc = 0;
@@ -289,6 +291,12 @@ static void parse_usb_midi_packet(midi_dev_t *dev, uint8_t port_idx, const uint8
         break;
     case 0x09:
         evt.type = (evt.data2 > 0) ? MIDI_EVT_NOTE_ON : MIDI_EVT_NOTE_OFF;
+        if (evt.type == MIDI_EVT_NOTE_ON) {
+            s_last_rx_ch = evt.channel;
+            ESP_LOGI(TAG, "USB-MIDI RX [%02X %02X %02X %02X] NoteOn ch=%u note=%u vel=%u",
+                     pkt[0], pkt[1], pkt[2], pkt[3],
+                     (unsigned)(evt.channel + 1), (unsigned)evt.data1, (unsigned)evt.data2);
+        }
         dispatch_rx_event(&evt);
         break;
     case 0x0B:
@@ -334,6 +342,13 @@ static void in_xfer_cb(usb_transfer_t *xfer)
 static void out_xfer_cb(usb_transfer_t *xfer)
 {
     midi_dev_t *dev = (midi_dev_t *)xfer->context;
+    if (xfer->status != USB_TRANSFER_STATUS_COMPLETED) {
+        s_tx_errors++;
+        if (s_tx_errors <= 10 || (s_tx_errors % 50) == 0) {
+            ESP_LOGW(TAG, "USB-MIDI OUT xfer failed: status=%d (err#=%u)",
+                     (int)xfer->status, (unsigned)s_tx_errors);
+        }
+    }
     if (dev != NULL) dev->out_busy = false;
 }
 
@@ -469,6 +484,7 @@ static void attach_device(uint8_t dev_addr)
     if (ep_out != 0 && usb_host_transfer_alloc(out_mps, 0, &slot->out_xfer) == ESP_OK) {
         slot->out_xfer->device_handle = dev_hdl;
         slot->out_xfer->bEndpointAddress = ep_out;
+        slot->out_xfer->timeout_ms = 120;
         slot->out_xfer->callback = out_xfer_cb;
         slot->out_xfer->context = slot;
     }
@@ -554,19 +570,26 @@ static void usb_tx_task(void *arg)
                         vTaskDelay(pdMS_TO_TICKS(1));
                         wait_ms++;
                     }
-                    if (dev->out_busy || !dev->in_use) break;
+                    if (dev->out_busy || !dev->in_use) {
+                        s_tx_errors++;
+                        break;
+                    }
 
                     size_t chunk = batch_len - off;
                     if (chunk > mps) chunk = mps;
 
                     memcpy(dev->out_xfer->data_buffer, &batch[off], chunk);
                     dev->out_xfer->num_bytes = (int)chunk;
+                    dev->out_xfer->timeout_ms = 120;
                     dev->out_busy = true;
-                    if (usb_host_transfer_submit(dev->out_xfer) == ESP_OK) {
+                    esp_err_t serr = usb_host_transfer_submit(dev->out_xfer);
+                    if (serr == ESP_OK) {
                         s_tx_packets += (uint32_t)(chunk / 4);
                         s_last_act_ms = now_ms();
                     } else {
                         dev->out_busy = false;
+                        s_tx_errors++;
+                        ESP_LOGW(TAG, "USB-MIDI OUT submit err: %s", esp_err_to_name(serr));
                         break;
                     }
                     off += chunk;
@@ -671,6 +694,8 @@ void usb_midi_get_status(usb_midi_status_t *out)
     }
     out->rx_packets = s_rx_packets;
     out->tx_packets = s_tx_packets;
+    out->tx_errors = s_tx_errors;
+    out->last_rx_ch = s_last_rx_ch;
     out->last_note = s_last_note;
     out->last_velocity = s_last_vel;
     out->last_cc = s_last_cc;
@@ -683,6 +708,11 @@ bool usb_midi_is_connected(void)
     usb_midi_status_t st = { 0 };
     usb_midi_get_status(&st);
     return st.connected;
+}
+
+uint8_t usb_midi_get_target_channel(void)
+{
+    return s_last_rx_ch & 0x0F;
 }
 
 static esp_err_t enqueue_pkt(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3)

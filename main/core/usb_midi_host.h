@@ -38,6 +38,8 @@ typedef struct {
     char product_name[48];
     uint32_t rx_packets;
     uint32_t tx_packets;
+    uint32_t tx_errors;
+    uint8_t last_rx_ch;
     uint8_t last_note;
     uint8_t last_velocity;
     uint8_t last_cc;
@@ -71,6 +73,7 @@ void usb_midi_unregister_rx_callback(int slot);
 
 void usb_midi_get_status(usb_midi_status_t *out_status);
 bool usb_midi_is_connected(void);
+uint8_t usb_midi_get_target_channel(void);
 
 /* Real-time MIDI OUT (thread-safe, sends via USB-MIDI Bulk OUT) */
 esp_err_t usb_midi_send_note_on(uint8_t channel, uint8_t note, uint8_t velocity);

@@ -116,19 +116,21 @@ static void schedule_note_off_locked(uint8_t note, int64_t off_us)
 
 static void flush_due_note_offs_locked(int64_t now_us)
 {
+    uint8_t ch = usb_midi_get_target_channel();
     for (int i = 0; i < MAX_PENDING_OFF; i++) {
         if (s_offs[i].active && now_us >= s_offs[i].off_us) {
             uint8_t n = s_offs[i].note;
             s_offs[i].active = false;
-            usb_midi_send_note_off(0, n);
+            usb_midi_send_note_off(ch, n);
         }
     }
 }
 
 static void trigger_hit_locked(uint8_t g, uint8_t pad_1_12, uint8_t vel, int64_t now_us)
 {
+    uint8_t ch = usb_midi_get_target_channel();
     uint8_t midi_note = ko2_pad_to_midi_note(g, pad_1_12);
-    usb_midi_send_note_on(0, midi_note, vel);
+    usb_midi_send_note_on(ch, midi_note, vel);
     schedule_note_off_locked(midi_note, now_us + 75000LL);
 
     if (g < KO2_GROUPS && pad_1_12 >= 1 && pad_1_12 <= 12) {
@@ -562,8 +564,7 @@ void ko2_seq_start(void)
         s_st.cur_beat = 1;
         s_st.cur_step16 = 1;
         s_st.phrase_progress = 0.0f;
-        /* Stop EP-133 internal sequencer so it acts as a pure sound module without double-triggering */
-        usb_midi_send_stop();
+        usb_midi_send_start();
         restart_timer_locked();
     }
     xSemaphoreGive(s_mux);
