@@ -1,0 +1,103 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "pak_parser.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    KO2_PERF_LOOP = 0,
+    KO2_PERF_AUTOFLOW = 1,
+} ko2_perf_mode_t;
+
+typedef enum {
+    KO2_MORPH_ORIGINAL = 0,
+    KO2_MORPH_BERLIN_TECHNO,
+    KO2_MORPH_DETROIT_ELECTRO,
+    KO2_MORPH_ACID_ELECTRO,
+    KO2_MORPH_DUB_TECHNO,
+    KO2_MORPH_BREAKBEAT,
+} ko2_genre_morph_t;
+
+typedef enum {
+    KO2_MACRO_KICK_DROP = 0,
+    KO2_MACRO_CLAP_ROLL,
+    KO2_MACRO_STUTTER,
+    KO2_MACRO_BREAK,
+    KO2_MACRO_COUNT
+} ko2_macro_t;
+
+typedef struct {
+    bool is_playing;
+    float bpm;
+    uint8_t swing_ticks;       /* 0..12 */
+    ko2_perf_mode_t perf_mode;
+    uint8_t quantize_bars;     /* 1 or 4 */
+    bool sysex_auto_switch;
+    bool send_midi_clock;
+
+    int active_song_idx;
+    uint8_t active_section;              /* 1-based */
+    uint8_t lane_section[KO2_GROUPS];    /* 1-based per lane */
+    uint8_t queued_section;              /* 0 = none */
+    uint8_t queued_lane[KO2_GROUPS];     /* 0 = none */
+
+    bool muted[KO2_GROUPS];
+    bool soloed[KO2_GROUPS];
+    float energy[KO2_GROUPS];            /* 0.2..1.4 */
+    bool macros[KO2_MACRO_COUNT];
+
+    float fx_x;                          /* 0..1 -> CC 12 */
+    float fx_y;                          /* 0..1 -> CC 13 */
+    ko2_genre_morph_t active_morph;
+
+    uint8_t cur_bar;                     /* 1..4 */
+    uint8_t cur_beat;                    /* 1..4 */
+    uint8_t cur_step16;                  /* 1..16 */
+    float phrase_progress;               /* 0..1 */
+    uint8_t cycle_bars;
+
+    uint32_t pad_flash_ms[KO2_GROUPS][KO2_PADS_PER_GROUP];
+} ko2_seq_snapshot_t;
+
+void ko2_seq_init(void);
+void ko2_seq_rescan_setlist(void);
+
+size_t ko2_seq_get_song_count(void);
+const ko2_song_t *ko2_seq_get_song(size_t idx);
+const ko2_song_t *ko2_seq_get_active_song(void);
+
+void ko2_seq_select_song(int idx);
+void ko2_seq_start(void);
+void ko2_seq_stop(void);
+void ko2_seq_toggle_play(void);
+
+void ko2_seq_set_bpm(float bpm);
+void ko2_seq_tap_tempo(void);
+void ko2_seq_set_swing(uint8_t swing_ticks);
+void ko2_seq_set_perf_mode(ko2_perf_mode_t mode);
+void ko2_seq_set_quantize_bars(uint8_t bars);
+void ko2_seq_set_sysex_auto(bool enabled);
+
+void ko2_seq_cue_section(uint8_t sec_1_based);
+void ko2_seq_cue_lane(uint8_t group_idx, uint8_t sec_1_based);
+
+void ko2_seq_toggle_mute(uint8_t group_idx);
+void ko2_seq_toggle_solo(uint8_t group_idx);
+void ko2_seq_cycle_energy(uint8_t group_idx);
+void ko2_seq_set_macro(ko2_macro_t macro, bool active);
+void ko2_seq_set_fx_xy(float x, float y);
+void ko2_seq_morph_genre(ko2_genre_morph_t genre);
+
+void ko2_seq_fire_manual_pad(uint8_t group_idx, uint8_t pad_1_to_12, uint8_t velocity);
+void ko2_seq_panic(void);
+
+void ko2_seq_get_snapshot(ko2_seq_snapshot_t *out);
+
+#ifdef __cplusplus
+}
+#endif

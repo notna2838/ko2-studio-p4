@@ -10,12 +10,13 @@ extern "C" {
 
 typedef enum {
     APP_ID_HOME = 0,
+    APP_ID_KO2_LIVE,
     APP_ID_VJ_CLIPS,
+    APP_ID_BOARD_SETUP,
     APP_ID_FUZZY_TECHNO,
     APP_ID_PHOTO_FRAME,
     APP_ID_WAVE_SIM,
     APP_ID_JELLYFIN,
-    APP_ID_BOARD_SETUP,
 } app_id_t;
 
 typedef struct {

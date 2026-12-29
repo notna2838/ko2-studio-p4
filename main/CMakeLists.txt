@@ -3,14 +3,40 @@ idf_component_register(
         "main.c"
         "lcd7b_lvgl.c"
         "app_manager.c"
+        "core/sd_storage.c"
+        "core/usb_midi_host.c"
+        "core/wifi_manager.c"
+        "core/inflate_raw.c"
+        "core/pak_parser.c"
+        "core/ko2_sequencer.c"
+        "apps/app_ko2_live.c"
         "apps/app_vj_clips.c"
+        "apps/app_board_setup.c"
         "apps/app_fuzzy_techno.c"
         "apps/app_photo_frame.c"
         "apps/app_wave_sim.c"
         "apps/app_jellyfin.c"
-        "apps/app_board_setup.c"
-    INCLUDE_DIRS "." "apps"
-    REQUIRES lcd7b lvgl__lvgl esp_lvgl_adapter spi_flash esp_psram esp_hw_support heap
+    INCLUDE_DIRS "." "apps" "core"
+    REQUIRES
+        lcd7b
+        lvgl__lvgl
+        esp_lvgl_adapter
+        spi_flash
+        esp_psram
+        esp_hw_support
+        heap
+        esp_timer
+        usb
+        esp_driver_jpeg
+        fatfs
+        nvs_flash
+        esp_wifi
+        esp_wifi_remote
+        esp_netif
+        esp_event
+        esp_http_server
+        esp_http_client
+        json
 )
 
 idf_component_get_property(LVGL_LIB lvgl__lvgl COMPONENT_LIB)
