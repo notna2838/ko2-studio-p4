@@ -55,12 +55,33 @@ static uint32_t rd_u32le(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static void wr_u16le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+static void wr_u32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
 static float rd_f32le(const uint8_t *p)
 {
     uint32_t u = rd_u32le(p);
     float f = 0.0f;
     memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+static void wr_f32le(uint8_t *p, float f)
+{
+    uint32_t u = 0;
+    memcpy(&u, &f, sizeof(u));
+    wr_u32le(p, u);
 }
 
 uint8_t ko2_pad_to_midi_note(uint8_t group_idx, uint8_t pad_1_to_12)
@@ -123,9 +144,7 @@ static void parse_pattern_bytes(const uint8_t *data, size_t len, ko2_pattern_t *
         size_t o = 4 + (size_t)i * 8;
         if (o + 8 > len) break;
         uint8_t b2 = data[o + 2];
-        if (b2 == 1 || b2 == 5) {
-            continue; /* automation record */
-        }
+        if (b2 == 1 || b2 == 5) continue;
         if ((b2 % 8) == 0 && b2 <= 88) {
             ko2_note_event_t *ev = &out->events[written++];
             ev->tick = rd_u16le(&data[o]);
@@ -167,6 +186,7 @@ static void parse_scenes_bytes(const uint8_t *data, size_t len, ko2_song_t *song
 
 static ko2_song_t *parse_project_tar(const uint8_t *tar, size_t tar_len,
                                      uint8_t proj_num,
+                                     const char *file_path,
                                      const char *file_name,
                                      const char *meta_title,
                                      const char *meta_key,
@@ -182,6 +202,7 @@ static ko2_song_t *parse_project_tar(const uint8_t *tar, size_t tar_len,
     song->fx_y = 0.5f;
     snprintf(song->fx_name, sizeof(song->fx_name), "DELAY");
     snprintf(song->source_file, sizeof(song->source_file), "%s", file_name);
+    snprintf(song->source_path, sizeof(song->source_path), "%s", file_path);
 
     int pad_count = 0;
     int pat_count = 0;
@@ -263,7 +284,6 @@ static ko2_song_t *parse_project_tar(const uint8_t *tar, size_t tar_len,
         return NULL;
     }
 
-    /* Ensure at least 1 section exists */
     if (song->section_count == 0) {
         song->section_count = 1;
         song->sections[0].index = 1;
@@ -279,7 +299,6 @@ static ko2_song_t *parse_project_tar(const uint8_t *tar, size_t tar_len,
         song->sections[0].bars = 4;
     }
 
-    /* Compute section bars and apply custom section names from meta.json */
     for (int i = 0; i < song->section_count; i++) {
         ko2_section_t *sec = &song->sections[i];
         if (i < 4 && meta_sec_names[i][0] != '\0') {
@@ -304,28 +323,25 @@ static ko2_song_t *parse_project_tar(const uint8_t *tar, size_t tar_len,
     if (meta_title && meta_title[0]) {
         snprintf(song->title, sizeof(song->title), "%s", meta_title);
     } else {
-        /* Strip extension from filename for clean title */
-        snprintf(song->title, sizeof(song->title), "%s (P0%u)", file_name, (unsigned)proj_num);
-        char *dot = strrchr(song->title, '.');
-        if (dot) snprintf(dot, 8, " P0%u", (unsigned)proj_num);
+        char base[40];
+        snprintf(base, sizeof(base), "%s", file_name);
+        char *dot = strrchr(base, '.');
+        if (dot) *dot = '\0';
+        snprintf(song->title, sizeof(song->title), "%.38s P0%u", base, (unsigned)proj_num);
     }
     snprintf(song->key, sizeof(song->key), "%s", (meta_key && meta_key[0]) ? meta_key : "—");
-    snprintf(song->vibe, sizeof(song->vibe), "%s", (meta_genre && meta_genre[0]) ? meta_genre : "SD Pack");
+    snprintf(song->vibe, sizeof(song->vibe), "%s", (meta_genre && meta_genre[0]) ? meta_genre : "SD Backup");
     return song;
 }
 
-/* -------------------- Streaming ZIP Reader (reads ONLY meta.json & P0X.tar!) -------------------- */
+/* -------------------- Streaming ZIP Reader -------------------- */
 
 static uint8_t *extract_zip_entry(FILE *f, uint32_t local_off, uint16_t method,
                                   uint32_t comp_size, uint32_t uncomp_size, size_t *out_len)
 {
-    if (comp_size > 2 * 1024 * 1024 || uncomp_size > 4 * 1024 * 1024) {
-        return NULL;
-    }
+    if (comp_size > 2 * 1024 * 1024 || uncomp_size > 4 * 1024 * 1024) return NULL;
     uint8_t lhdr[30];
-    if (fseek(f, (long)local_off, SEEK_SET) != 0 || fread(lhdr, 1, 30, f) != 30) {
-        return NULL;
-    }
+    if (fseek(f, (long)local_off, SEEK_SET) != 0 || fread(lhdr, 1, 30, f) != 30) return NULL;
     if (rd_u32le(lhdr) != 0x04034B50U) return NULL;
     uint16_t nlen = rd_u16le(&lhdr[26]);
     uint16_t elen = rd_u16le(&lhdr[28]);
@@ -333,35 +349,22 @@ static uint8_t *extract_zip_entry(FILE *f, uint32_t local_off, uint16_t method,
 
     uint8_t *comp = (uint8_t *)psram_malloc(comp_size + 1);
     if (!comp) return NULL;
-    if (fread(comp, 1, comp_size, f) != comp_size) {
-        free(comp);
-        return NULL;
-    }
+    if (fread(comp, 1, comp_size, f) != comp_size) { free(comp); return NULL; }
     comp[comp_size] = 0;
 
-    if (method == 0) {
-        *out_len = comp_size;
-        return comp;
-    }
+    if (method == 0) { *out_len = comp_size; return comp; }
     if (method == 8) {
         size_t alloc_sz = (uncomp_size > 0) ? uncomp_size : (comp_size * 4 + 4096);
         uint8_t *out = (uint8_t *)psram_malloc(alloc_sz + 1);
-        if (!out) {
-            free(comp);
-            return NULL;
-        }
+        if (!out) { free(comp); return NULL; }
         size_t dlen = alloc_sz;
         int res = inflate_raw(out, &dlen, comp, comp_size);
         free(comp);
-        if (res != 0) {
-            free(out);
-            return NULL;
-        }
+        if (res != 0) { free(out); return NULL; }
         out[dlen] = 0;
         *out_len = dlen;
         return out;
     }
-
     free(comp);
     return NULL;
 }
@@ -375,60 +378,32 @@ size_t ko2_parse_pak_file(const char *file_path, const char *file_name, ko2_setl
 
     fseek(f, 0, SEEK_END);
     long fsize_l = ftell(f);
-    if (fsize_l < 22) {
-        fclose(f);
-        return 0;
-    }
+    if (fsize_l < 22) { fclose(f); return 0; }
     size_t fsize = (size_t)fsize_l;
 
-    /* Locate ZIP End-of-Central-Directory within last 65558 bytes */
     size_t tail_len = (fsize > 65558) ? 65558 : fsize;
     uint8_t *tail = (uint8_t *)psram_malloc(tail_len);
-    if (!tail) {
-        fclose(f);
-        return 0;
-    }
+    if (!tail) { fclose(f); return 0; }
     fseek(f, (long)(fsize - tail_len), SEEK_SET);
-    if (fread(tail, 1, tail_len, f) != tail_len) {
-        free(tail);
-        fclose(f);
-        return 0;
-    }
+    if (fread(tail, 1, tail_len, f) != tail_len) { free(tail); fclose(f); return 0; }
 
     int eocd_idx = -1;
     for (int i = (int)tail_len - 22; i >= 0; i--) {
-        if (rd_u32le(&tail[i]) == 0x06054B50U) {
-            eocd_idx = i;
-            break;
-        }
+        if (rd_u32le(&tail[i]) == 0x06054B50U) { eocd_idx = i; break; }
     }
-    if (eocd_idx < 0) {
-        free(tail);
-        fclose(f);
-        return 0;
-    }
+    if (eocd_idx < 0) { free(tail); fclose(f); return 0; }
 
     uint16_t total_entries = rd_u16le(&tail[eocd_idx + 10]);
     uint32_t cd_size = rd_u32le(&tail[eocd_idx + 12]);
     uint32_t cd_off = rd_u32le(&tail[eocd_idx + 16]);
     free(tail);
 
-    if (cd_size == 0 || cd_size > 2 * 1024 * 1024 || cd_off + cd_size > fsize) {
-        fclose(f);
-        return 0;
-    }
+    if (cd_size == 0 || cd_size > 2 * 1024 * 1024 || cd_off + cd_size > fsize) { fclose(f); return 0; }
 
     uint8_t *cd = (uint8_t *)psram_malloc(cd_size);
-    if (!cd) {
-        fclose(f);
-        return 0;
-    }
+    if (!cd) { fclose(f); return 0; }
     fseek(f, (long)cd_off, SEEK_SET);
-    if (fread(cd, 1, cd_size, f) != cd_size) {
-        free(cd);
-        fclose(f);
-        return 0;
-    }
+    if (fread(cd, 1, cd_size, f) != cd_size) { free(cd); fclose(f); return 0; }
 
     typedef struct {
         bool found;
@@ -454,9 +429,7 @@ size_t ko2_parse_pak_file(const char *file_path, const char *file_name, ko2_setl
 
         char ename[128] = { 0 };
         size_t cp = (nlen < sizeof(ename) - 1) ? nlen : (sizeof(ename) - 1);
-        if (pos + 46 + cp <= cd_size) {
-            memcpy(ename, &cd[pos + 46], cp);
-        }
+        if (pos + 46 + cp <= cd_size) memcpy(ename, &cd[pos + 46], cp);
         pos += 46U + nlen + elen + clen;
 
         const char *clean = ename;
@@ -488,9 +461,7 @@ size_t ko2_parse_pak_file(const char *file_path, const char *file_name, ko2_setl
             cJSON *j = cJSON_Parse((const char *)mbytes);
             if (j) {
                 cJSON *pt = cJSON_GetObjectItem(j, "pak_type");
-                if (cJSON_IsString(pt) && strcmp(pt->valuestring, "project") == 0) {
-                    is_single_ppak = true;
-                }
+                if (cJSON_IsString(pt) && strcmp(pt->valuestring, "project") == 0) is_single_ppak = true;
                 cJSON *st = cJSON_GetObjectItem(j, "song_title");
                 if (cJSON_IsString(st)) snprintf(meta_title, sizeof(meta_title), "%s", st->valuestring);
                 cJSON *sk = cJSON_GetObjectItem(j, "song_key");
@@ -501,9 +472,7 @@ size_t ko2_parse_pak_file(const char *file_path, const char *file_name, ko2_setl
                 if (cJSON_IsArray(sn)) {
                     for (int k = 0; k < 4 && k < cJSON_GetArraySize(sn); k++) {
                         cJSON *it = cJSON_GetArrayItem(sn, k);
-                        if (cJSON_IsString(it)) {
-                            snprintf(meta_sec_names[k], sizeof(meta_sec_names[k]), "%s", it->valuestring);
-                        }
+                        if (cJSON_IsString(it)) snprintf(meta_sec_names[k], sizeof(meta_sec_names[k]), "%s", it->valuestring);
                     }
                 }
                 cJSON_Delete(j);
@@ -521,7 +490,7 @@ size_t ko2_parse_pak_file(const char *file_path, const char *file_name, ko2_setl
         if (!tbytes) continue;
 
         ko2_song_t *s = parse_project_tar(
-            tbytes, tlen, (uint8_t)p, file_name,
+            tbytes, tlen, (uint8_t)p, file_path, file_name,
             is_single_ppak ? meta_title : NULL,
             is_single_ppak ? meta_key : NULL,
             is_single_ppak ? meta_genre : NULL,
@@ -538,7 +507,7 @@ size_t ko2_parse_pak_file(const char *file_path, const char *file_name, ko2_setl
     return added;
 }
 
-/* -------------------- Built-in Berlin Electro Starter Setlist -------------------- */
+/* -------------------- Song Builder (Built-in & "+ NEW" Song Creator) -------------------- */
 
 static void add_ev(ko2_pattern_t *pat, uint16_t tick, uint8_t pad, uint8_t vel)
 {
@@ -551,23 +520,22 @@ static void add_ev(ko2_pattern_t *pat, uint16_t tick, uint8_t pad, uint8_t vel)
     e->duration = 16;
 }
 
-static ko2_song_t *create_builtin_song(const char *title, const char *key, const char *vibe,
-                                       const char *fx_name, uint8_t proj_num, float bpm, int style)
+ko2_song_t *ko2_song_create_new(const char *title, float bpm, uint8_t proj_num, int style)
 {
     ko2_song_t *s = (ko2_song_t *)psram_calloc(1, sizeof(ko2_song_t));
     if (!s) return NULL;
-    snprintf(s->title, sizeof(s->title), "%s", title);
-    snprintf(s->key, sizeof(s->key), "%s", key);
-    snprintf(s->vibe, sizeof(s->vibe), "%s", vibe);
-    snprintf(s->fx_name, sizeof(s->fx_name), "%s", fx_name);
-    snprintf(s->source_file, sizeof(s->source_file), "built-in");
-    s->project_num = proj_num;
+    snprintf(s->title, sizeof(s->title), "%s", (title && title[0]) ? title : "New KO2 Jam");
+    snprintf(s->key, sizeof(s->key), "F min");
+    static const char *VIBES[6] = { "Berlin Techno", "Detroit Electro", "Acid Electro", "Dub Techno", "Breakbeat", "Custom Blank" };
+    snprintf(s->vibe, sizeof(s->vibe), "%s", (style >= 0 && style < 6) ? VIBES[style] : "Custom");
+    snprintf(s->fx_name, sizeof(s->fx_name), "DELAY");
+    snprintf(s->source_file, sizeof(s->source_file), "custom");
+    s->project_num = (proj_num >= 1 && proj_num <= 9) ? proj_num : 5;
     s->is_builtin = true;
-    s->bpm = bpm;
+    s->bpm = (bpm >= 60.0f && bpm <= 200.0f) ? bpm : 135.0f;
     s->fx_x = 0.45f;
     s->fx_y = 0.35f;
 
-    /* Label standard EP-133 performance pads */
     const char *drum_names[12] = { "PERC", "TOM", "CRASH", "OHAT", "CHAT", "SHAK", "CLAP", "SNARE", "RIM", "KICK", "SUBK", "FX" };
     for (int g = 0; g < KO2_GROUPS; g++) {
         for (int p = 0; p < 12; p++) {
@@ -584,14 +552,18 @@ static ko2_song_t *create_builtin_song(const char *title, const char *key, const
         sec->index = (uint8_t)(si + 1);
         snprintf(sec->name, sizeof(sec->name), "%s", SEC_DEF_NAMES[si]);
         sec->bars = 4;
-        for (int g = 0; g < KO2_GROUPS; g++) {
-            sec->patterns[g] = (uint8_t)(si + 1);
-        }
+        for (int g = 0; g < KO2_GROUPS; g++) sec->patterns[g] = (uint8_t)(si + 1);
         s->song_order[si] = (uint8_t)(si + 1);
     }
     s->song_order_len = 4;
 
-    /* Populate 4 sections x 4 groups with punchy Berlin/Detroit club grooves */
+    if (style == 5) { /* Blank slate */
+        for (int sec = 1; sec <= 4; sec++) {
+            for (int g = 0; g < KO2_GROUPS; g++) s->patterns[g][sec].bars = 4;
+        }
+        return s;
+    }
+
     for (int sec = 1; sec <= 4; sec++) {
         ko2_pattern_t *pa = &s->patterns[0][sec];
         ko2_pattern_t *pb = &s->patterns[1][sec];
@@ -601,14 +573,18 @@ static ko2_song_t *create_builtin_song(const char *title, const char *key, const
 
         for (int bar = 0; bar < 4; bar++) {
             uint16_t bo = (uint16_t)(bar * 384);
-            /* Group A: Drums */
             if (sec != 3) {
-                if (style == 0) { /* Berlin 4x4 Techno */
+                if (style == 0 || style == 3) { /* Berlin / Dub 4x4 */
                     add_ev(pa, bo + 0, 10, 126);
                     add_ev(pa, bo + 96, 10, 124);
                     add_ev(pa, bo + 192, 10, 126);
                     add_ev(pa, bo + 288, 10, 124);
-                } else { /* Detroit / Acid Broken Electro */
+                } else if (style == 4) { /* Breakbeat */
+                    add_ev(pa, bo + 0, 10, 125);
+                    add_ev(pa, bo + 144, 10, 120);
+                    add_ev(pa, bo + 216, 10, 124);
+                    add_ev(pa, bo + 336, 10, 114);
+                } else { /* Detroit / Acid Broken */
                     add_ev(pa, bo + 0, 10, 127);
                     add_ev(pa, bo + 144, 10, 122);
                     add_ev(pa, bo + 240, 10, 125);
@@ -621,13 +597,9 @@ static ko2_song_t *create_builtin_song(const char *title, const char *key, const
             }
             for (int st = 0; st < 16; st++) {
                 uint16_t t = (uint16_t)(bo + st * 24);
-                if (st == 2 || st == 6 || st == 10 || st == 14) {
-                    add_ev(pa, t, (sec == 4) ? 4 : 6, 98);
-                } else if (st % 2 == 0) {
-                    add_ev(pa, t, 5, 76);
-                }
+                if (st == 2 || st == 6 || st == 10 || st == 14) add_ev(pa, t, (sec == 4) ? 4 : 6, 98);
+                else if (st % 2 == 0) add_ev(pa, t, 5, 76);
             }
-            /* Group B: Bass */
             if (sec != 3) {
                 add_ev(pb, bo + 0, 10, 112);
                 add_ev(pb, bo + 72, 11, 96);
@@ -635,13 +607,11 @@ static ko2_song_t *create_builtin_song(const char *title, const char *key, const
                 add_ev(pb, bo + 240, 12, 108);
                 if (sec == 4) add_ev(pb, bo + 336, 9, 104);
             }
-            /* Group C: Synths */
             if (sec >= 2) {
                 add_ev(pc, bo + 0, 10, 102);
                 add_ev(pc, bo + 192, 11, 96);
                 if (sec == 4) add_ev(pc, bo + 288, 7, 115);
             }
-            /* Group D: Atmos / FX */
             if (bar == 0) add_ev(pd, bo + 0, 10, 96);
             if (sec == 3 && bar == 3) add_ev(pd, bo + 192, 12, 118);
         }
@@ -649,28 +619,196 @@ static ko2_song_t *create_builtin_song(const char *title, const char *key, const
     return s;
 }
 
+/* -------------------- STORE ZIP + TAR .PPAK Writer (Save Edited Songs to SD!) -------------------- */
+
+static uint32_t crc32_calc(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320U & (-(int32_t)(crc & 1U)));
+    }
+    return ~crc;
+}
+
+static size_t tar_append_member(uint8_t *buf, size_t cap, size_t pos,
+                                const char *name, const uint8_t *data, size_t len)
+{
+    size_t padded = (len + 511U) & ~511U;
+    if (pos + 512U + padded > cap) return pos;
+    uint8_t *hdr = &buf[pos];
+    memset(hdr, 0, 512);
+    snprintf((char *)hdr, 100, "%s", name);
+    snprintf((char *)&hdr[100], 8, "0000644");
+    snprintf((char *)&hdr[124], 12, "%011o", (unsigned)len);
+    hdr[156] = '0';
+    memset(&hdr[148], ' ', 8);
+    unsigned sum = 0;
+    for (int i = 0; i < 512; i++) sum += hdr[i];
+    snprintf((char *)&hdr[148], 8, "%06o", sum);
+    hdr[154] = '\0';
+    hdr[155] = ' ';
+    memcpy(&buf[pos + 512], data, len);
+    memset(&buf[pos + 512 + len], 0, padded - len);
+    return pos + 512U + padded;
+}
+
+esp_err_t ko2_save_song_ppak(const ko2_song_t *song, const char *dst_path)
+{
+    if (!song || !dst_path || !sd_storage_is_mounted()) return ESP_ERR_INVALID_STATE;
+
+    const size_t tar_cap = 160 * 1024;
+    uint8_t *tar = (uint8_t *)psram_calloc(1, tar_cap);
+    if (!tar) return ESP_ERR_NO_MEM;
+    size_t tpos = 0;
+
+    /* 1. settings (222B) */
+    uint8_t settings[222] = { 0 };
+    wr_f32le(&settings[4], song->bpm);
+    tpos = tar_append_member(tar, tar_cap, tpos, "settings", settings, sizeof(settings));
+
+    /* 2. scenes (712B) */
+    uint8_t scenes[712] = { 0 };
+    for (int i = 0; i < song->section_count && i < 16; i++) {
+        size_t o = 7 + (size_t)i * 6;
+        scenes[o + 0] = song->sections[i].patterns[0];
+        scenes[o + 1] = song->sections[i].patterns[1];
+        scenes[o + 2] = song->sections[i].patterns[2];
+        scenes[o + 3] = song->sections[i].patterns[3];
+        scenes[o + 4] = 4;
+        scenes[o + 5] = 4;
+    }
+    scenes[604] = 1;
+    scenes[612] = song->song_order_len;
+    for (int i = 0; i < song->song_order_len && i < 16; i++) scenes[613 + i] = song->song_order[i];
+    tpos = tar_append_member(tar, tar_cap, tpos, "scenes", scenes, sizeof(scenes));
+
+    /* 3. patterns/a..dNN */
+    uint8_t pbuf[4 + KO2_MAX_EVENTS * 8];
+    for (int g = 0; g < KO2_GROUPS; g++) {
+        for (int pi = 1; pi < KO2_MAX_PATTERNS; pi++) {
+            const ko2_pattern_t *pat = &song->patterns[g][pi];
+            if (pat->event_count == 0) continue;
+            uint16_t cnt = (pat->event_count > 255) ? 255 : pat->event_count;
+            pbuf[0] = 0;
+            pbuf[1] = (pat->bars >= 1) ? pat->bars : 4;
+            pbuf[2] = (uint8_t)cnt;
+            pbuf[3] = 0;
+            for (uint16_t i = 0; i < cnt; i++) {
+                size_t o = 4 + (size_t)i * 8;
+                wr_u16le(&pbuf[o], pat->events[i].tick);
+                pbuf[o + 2] = (uint8_t)((pat->events[i].pad - 1) * 8);
+                pbuf[o + 3] = pat->events[i].note ? pat->events[i].note : 60;
+                pbuf[o + 4] = pat->events[i].velocity;
+                wr_u16le(&pbuf[o + 5], pat->events[i].duration ? pat->events[i].duration : 16);
+                pbuf[o + 7] = 0;
+            }
+            char pname[24];
+            snprintf(pname, sizeof(pname), "patterns/%c%02d", 'a' + g, pi);
+            tpos = tar_append_member(tar, tar_cap, tpos, pname, pbuf, 4 + (size_t)cnt * 8);
+        }
+    }
+    /* End-of-tar 1024 zero bytes */
+    if (tpos + 1024 <= tar_cap) tpos += 1024;
+
+    /* 4. meta.json */
+    char meta_json[512];
+    int mlen = snprintf(meta_json, sizeof(meta_json),
+                        "{\"pak_type\":\"project\",\"device_sku\":\"TE032AS001\",\"song_title\":\"%s\","
+                        "\"song_key\":\"%s\",\"song_genre\":\"%s\",\"section_names\":[\"%s\",\"%s\",\"%s\",\"%s\"]}",
+                        song->title, song->key, song->vibe,
+                        song->sections[0].name,
+                        song->section_count > 1 ? song->sections[1].name : "Main Groove",
+                        song->section_count > 2 ? song->sections[2].name : "Breakdown",
+                        song->section_count > 3 ? song->sections[3].name : "Peak Climax");
+
+    /* Write 2-entry STORE ZIP (/meta.json + /projects/P0X.tar) */
+    FILE *f = fopen(dst_path, "wb");
+    if (!f) { free(tar); return ESP_FAIL; }
+
+    char tar_name[32];
+    snprintf(tar_name, sizeof(tar_name), "/projects/P0%u.tar", (unsigned)song->project_num);
+    const char *names[2] = { "/meta.json", tar_name };
+    const uint8_t *datas[2] = { (const uint8_t *)meta_json, tar };
+    size_t lens[2] = { (size_t)mlen, tpos };
+    uint32_t crcs[2];
+    uint32_t offs[2];
+
+    uint32_t cur_off = 0;
+    for (int i = 0; i < 2; i++) {
+        offs[i] = cur_off;
+        crcs[i] = crc32_calc(datas[i], lens[i]);
+        uint16_t nl = (uint16_t)strlen(names[i]);
+        uint8_t lh[30] = { 0 };
+        wr_u32le(&lh[0], 0x04034B50U);
+        wr_u16le(&lh[4], 20);
+        wr_u32le(&lh[14], crcs[i]);
+        wr_u32le(&lh[18], (uint32_t)lens[i]);
+        wr_u32le(&lh[22], (uint32_t)lens[i]);
+        wr_u16le(&lh[26], nl);
+        fwrite(lh, 1, 30, f);
+        fwrite(names[i], 1, nl, f);
+        fwrite(datas[i], 1, lens[i], f);
+        cur_off += 30U + nl + (uint32_t)lens[i];
+    }
+
+    uint32_t cd_start = cur_off;
+    for (int i = 0; i < 2; i++) {
+        uint16_t nl = (uint16_t)strlen(names[i]);
+        uint8_t cdh[46] = { 0 };
+        wr_u32le(&cdh[0], 0x02014B50U);
+        wr_u16le(&cdh[4], 20);
+        wr_u16le(&cdh[6], 20);
+        wr_u32le(&cdh[16], crcs[i]);
+        wr_u32le(&cdh[20], (uint32_t)lens[i]);
+        wr_u32le(&cdh[24], (uint32_t)lens[i]);
+        wr_u16le(&cdh[28], nl);
+        wr_u32le(&cdh[42], offs[i]);
+        fwrite(cdh, 1, 46, f);
+        fwrite(names[i], 1, nl, f);
+        cur_off += 46U + nl;
+    }
+
+    uint8_t eocd[22] = { 0 };
+    wr_u32le(&eocd[0], 0x06054B50U);
+    wr_u16le(&eocd[8], 2);
+    wr_u16le(&eocd[10], 2);
+    wr_u32le(&eocd[12], cur_off - cd_start);
+    wr_u32le(&eocd[16], cd_start);
+    fwrite(eocd, 1, 22, f);
+
+    fclose(f);
+    free(tar);
+    ESP_LOGI(TAG, "Saved edited song to %s", dst_path);
+    return ESP_OK;
+}
+
+static void scan_dir_into_setlist(const char *dir_path, ko2_setlist_t *list)
+{
+    sd_file_entry_t *files = (sd_file_entry_t *)psram_calloc(32, sizeof(sd_file_entry_t));
+    if (!files) return;
+    static const char *const exts[] = { ".ppak", ".pak" };
+    size_t n = sd_storage_scan_dir(dir_path, exts, 2, files, 32);
+    for (size_t i = 0; i < n && list->count < KO2_MAX_SONGS; i++) {
+        ko2_parse_pak_file(files[i].path, files[i].name, list);
+    }
+    free(files);
+}
+
 size_t ko2_setlist_load_all(ko2_setlist_t *list)
 {
     ko2_setlist_free(list);
 
     if (sd_storage_is_mounted()) {
-        sd_file_entry_t *files = (sd_file_entry_t *)psram_calloc(KO2_MAX_SONGS, sizeof(sd_file_entry_t));
-        if (files) {
-            static const char *const exts[] = { ".ppak", ".pak" };
-            size_t n = sd_storage_scan_dir(sd_storage_packs_dir(), exts, 2, files, KO2_MAX_SONGS);
-            for (size_t i = 0; i < n && list->count < KO2_MAX_SONGS; i++) {
-                ko2_parse_pak_file(files[i].path, files[i].name, list);
-            }
-            free(files);
-        }
+        scan_dir_into_setlist(sd_storage_packs_dir(), list);
+        scan_dir_into_setlist(sd_storage_backups_dir(), list);
     }
 
-    /* Always include built-in Berlin Electro starter songs if SD has < 1 song */
     if (list->count == 0) {
-        ko2_song_t *s1 = create_builtin_song("Kraftwerk Overdrive", "E min", "Berlin Electro", "DELAY", 6, 135.0f, 1);
-        ko2_song_t *s2 = create_builtin_song("Tresor Subterranean", "D min", "Warehouse Techno", "REVERB", 7, 136.0f, 0);
-        ko2_song_t *s3 = create_builtin_song("Detroit Acid Machine", "A min", "Acid Electro", "DISTORT", 8, 140.0f, 1);
-        ko2_song_t *s4 = create_builtin_song("Spree Dub Minimal", "F min", "Dub Techno", "CHORUS", 9, 126.0f, 0);
+        ko2_song_t *s1 = ko2_song_create_new("Kraftwerk Overdrive", 135.0f, 6, 1);
+        ko2_song_t *s2 = ko2_song_create_new("Tresor Subterranean", 136.0f, 7, 0);
+        ko2_song_t *s3 = ko2_song_create_new("Detroit Acid Machine", 140.0f, 8, 2);
+        ko2_song_t *s4 = ko2_song_create_new("Spree Dub Minimal", 126.0f, 9, 3);
         if (s1) list->songs[list->count++] = s1;
         if (s2) list->songs[list->count++] = s2;
         if (s3) list->songs[list->count++] = s3;

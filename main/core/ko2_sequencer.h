@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "esp_err.h"
 #include "pak_parser.h"
 
 #ifdef __cplusplus
@@ -95,6 +96,20 @@ void ko2_seq_morph_genre(ko2_genre_morph_t genre);
 
 void ko2_seq_fire_manual_pad(uint8_t group_idx, uint8_t pad_1_to_12, uint8_t velocity);
 void ko2_seq_panic(void);
+
+/* --- Android Project Loops Composer & Strudel Euclidean Extensions --- */
+bool ko2_seq_get_step_hit(uint8_t sec_1_4, uint8_t grp_0_3, uint8_t bar_0_3, uint8_t pad_1_12, uint8_t step_0_15);
+bool ko2_seq_toggle_step_hit(uint8_t sec_1_4, uint8_t grp_0_3, uint8_t bar_0_3, uint8_t pad_1_12, uint8_t step_0_15);
+void ko2_seq_copy_bar1_to_all(uint8_t sec_1_4, uint8_t grp_0_3);
+void ko2_seq_clear_bar(uint8_t sec_1_4, uint8_t grp_0_3, uint8_t bar_0_3);
+
+void ko2_seq_apply_euclidean(uint8_t sec_1_4,
+                             uint8_t kick_k, uint8_t clap_k, uint8_t hat_k,
+                             uint8_t bass_k, uint8_t synth_k, uint8_t rot);
+void ko2_seq_apply_strudel_preset(uint8_t sec_1_4, int preset_id);
+
+int ko2_seq_create_new_song(const char *title, float bpm, uint8_t proj_num, int style);
+esp_err_t ko2_seq_save_active_song_to_sd(char *out_path, size_t out_len);
 
 void ko2_seq_get_snapshot(ko2_seq_snapshot_t *out);
 

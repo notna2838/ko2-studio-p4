@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,7 +14,7 @@ extern "C" {
 #define KO2_MAX_PATTERNS    16  /* 1-based patterns 1..15 */
 #define KO2_MAX_EVENTS      256 /* EP-133 pattern max 255 events */
 #define KO2_MAX_SECTIONS    8
-#define KO2_MAX_SONGS       32
+#define KO2_MAX_SONGS       64
 
 typedef struct {
     uint16_t tick;      /* 0 .. bars*384 - 1 (96 PPQN) */
@@ -49,6 +50,7 @@ typedef struct {
     char vibe[32];
     char fx_name[12];
     char source_file[64];
+    char source_path[128];
     uint8_t project_num;           /* 1..9 for EP-133 SysEx project switch */
     bool is_builtin;
     float bpm;
@@ -76,8 +78,8 @@ void ko2_setlist_init(ko2_setlist_t *list);
 void ko2_setlist_free(ko2_setlist_t *list);
 
 /**
- * Load all .ppak and .pak songs from `/sdcard/ko2/packs/` (if SD mounted)
- * and append built-in Berlin Electro starter songs if none found (or always as fallback).
+ * Load all .ppak and .pak songs from BOTH `/sdcard/KO2/packs` and `/sdcard/KO2/backups`.
+ * Falls back to built-in Berlin Electro starter songs if SD has none.
  */
 size_t ko2_setlist_load_all(ko2_setlist_t *list);
 
@@ -85,6 +87,17 @@ size_t ko2_setlist_load_all(ko2_setlist_t *list);
  * Parse a single .ppak or .pak archive file and append its non-empty projects to `list`.
  */
 size_t ko2_parse_pak_file(const char *file_path, const char *file_name, ko2_setlist_t *list);
+
+/**
+ * Create a brand-new editable KO2 song project (Android "+ NEW" feature).
+ * style: 0=Berlin 4x4, 1=Detroit Broken, 2=Acid, 3=Dub, 4=Breakbeat, 5=Blank
+ */
+ko2_song_t *ko2_song_create_new(const char *title, float bpm, uint8_t proj_num, int style);
+
+/**
+ * Save a ko2_song_t directly to SD card as an EP-133-compatible .ppak ZIP archive!
+ */
+esp_err_t ko2_save_song_ppak(const ko2_song_t *song, const char *dst_path);
 
 #ifdef __cplusplus
 }

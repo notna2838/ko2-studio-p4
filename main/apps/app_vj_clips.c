@@ -698,12 +698,16 @@ static void vj_clips_open(lv_obj_t *parent)
         return;
     }
 
-    /* Scan SD card for MJPEG clips */
+    /* Scan both /KO2/vj and /Videos on SD card for MJPEG clips */
     s_clips = (sd_file_entry_t *)heap_caps_calloc(VJ_MAX_CLIPS, sizeof(sd_file_entry_t), MALLOC_CAP_SPIRAM);
     s_clip_count = 0;
     if (s_clips && sd_storage_is_mounted()) {
         static const char *const vj_exts[] = { ".mjpeg", ".mjpg", ".avi", ".jpg", ".jpeg" };
         s_clip_count = sd_storage_scan_dir(sd_storage_vj_dir(), vj_exts, 5, s_clips, VJ_MAX_CLIPS);
+        if (s_clip_count < VJ_MAX_CLIPS) {
+            s_clip_count += sd_storage_scan_dir(sd_storage_videos_dir(), vj_exts, 5,
+                                                &s_clips[s_clip_count], VJ_MAX_CLIPS - s_clip_count);
+        }
     }
 
     /* Initialize ESP32-P4 Hardware JPEG Decoder */

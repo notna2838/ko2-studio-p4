@@ -11,6 +11,7 @@ idf_component_register(
         "core/ko2_sequencer.c"
         "apps/app_ko2_live.c"
         "apps/app_vj_clips.c"
+        "apps/app_file_explorer.c"
         "apps/app_board_setup.c"
         "apps/app_fuzzy_techno.c"
         "apps/app_photo_frame.c"

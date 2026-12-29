@@ -1,4 +1,5 @@
 build/
+build_ci/
 managed_components/
 components/gen_bmgr_codes/
 dependencies.lock

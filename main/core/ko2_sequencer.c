@@ -1,7 +1,10 @@
 #include "ko2_sequencer.h"
+#include "sd_storage.h"
 #include "usb_midi_host.h"
 
+#include <ctype.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -42,10 +45,17 @@ static uint32_t now_ms(void)
 
 static ko2_song_t *active_song_locked(void)
 {
-    if (s_st.active_song_idx < 0 || (size_t)s_st.active_song_idx >= s_setlist.count) {
-        return NULL;
-    }
+    if (s_st.active_song_idx < 0 || (size_t)s_st.active_song_idx >= s_setlist.count) return NULL;
     return s_setlist.songs[s_st.active_song_idx];
+}
+
+static ko2_section_t *find_section_mut_locked(ko2_song_t *song, uint8_t sec_idx)
+{
+    if (!song || song->section_count == 0) return NULL;
+    for (int i = 0; i < song->section_count; i++) {
+        if (song->sections[i].index == sec_idx) return &song->sections[i];
+    }
+    return &song->sections[0];
 }
 
 static const ko2_section_t *find_section_locked(const ko2_song_t *song, uint8_t sec_idx)
@@ -55,6 +65,21 @@ static const ko2_section_t *find_section_locked(const ko2_song_t *song, uint8_t 
         if (song->sections[i].index == sec_idx) return &song->sections[i];
     }
     return &song->sections[0];
+}
+
+static ko2_pattern_t *ensure_pattern_locked(ko2_song_t *song, uint8_t sec_1_4, uint8_t grp_0_3)
+{
+    if (!song || grp_0_3 >= KO2_GROUPS) return NULL;
+    ko2_section_t *sec = find_section_mut_locked(song, sec_1_4);
+    if (!sec) return NULL;
+    uint8_t pidx = sec->patterns[grp_0_3];
+    if (pidx == 0 || pidx >= KO2_MAX_PATTERNS) {
+        pidx = (sec->index >= 1 && sec->index < KO2_MAX_PATTERNS) ? sec->index : 1;
+        sec->patterns[grp_0_3] = pidx;
+    }
+    ko2_pattern_t *pat = &song->patterns[grp_0_3][pidx];
+    if (pat->bars < 1) pat->bars = 4;
+    return pat;
 }
 
 static uint8_t get_cycle_bars_locked(const ko2_song_t *song)
@@ -107,7 +132,6 @@ static void trigger_hit_locked(uint8_t g, uint8_t pad_1_12, uint8_t vel, int64_t
         s_st.pad_flash_ms[g][pad_1_12 - 1] = now_ms();
     }
 
-    /* Also feed internal MIDI event bus so VJ Clips visualizes live beats! */
     usb_midi_event_t evt = {
         .type = MIDI_EVT_NOTE_ON,
         .port_idx = 0,
@@ -124,7 +148,6 @@ static void restart_timer_locked(void)
     if (!s_tick_timer) return;
     esp_timer_stop(s_tick_timer);
     if (!s_st.is_playing) return;
-    /* 1 internal tick = 60,000,000 / (bpm * 96) microseconds */
     uint64_t us_per_tick = (uint64_t)(60000000.0 / ((double)s_st.bpm * (double)PPQN));
     if (us_per_tick < 1500) us_per_tick = 1500;
     esp_timer_start_periodic(s_tick_timer, us_per_tick);
@@ -168,35 +191,22 @@ static void apply_queued_transitions_locked(ko2_song_t *song, bool is_cycle_end)
         for (int g = 0; g < KO2_GROUPS; g++) s_st.lane_section[g] = next_s;
     }
 
-    if (switched_full) {
-        s_tick = 0;
-    }
+    if (switched_full) s_tick = 0;
 }
 
 static void tick_timer_cb(void *arg)
 {
     (void)arg;
-    if (xSemaphoreTake(s_mux, 0) != pdTRUE) {
-        return;
-    }
-    if (!s_st.is_playing) {
-        xSemaphoreGive(s_mux);
-        return;
-    }
+    if (xSemaphoreTake(s_mux, 0) != pdTRUE) return;
+    if (!s_st.is_playing) { xSemaphoreGive(s_mux); return; }
 
     ko2_song_t *song = active_song_locked();
-    if (!song) {
-        xSemaphoreGive(s_mux);
-        return;
-    }
+    if (!song) { xSemaphoreGive(s_mux); return; }
 
     int64_t now_us = esp_timer_get_time();
     flush_due_note_offs_locked(now_us);
 
-    /* 24 PPQN MIDI clock = every 4 internal ticks (96 / 24 = 4) */
-    if (s_st.send_midi_clock && (s_tick % 4) == 0) {
-        usb_midi_send_clock();
-    }
+    if (s_st.send_midi_clock && (s_tick % 4) == 0) usb_midi_send_clock();
 
     uint32_t cycle_bars = get_cycle_bars_locked(song);
     uint32_t cycle_ticks = cycle_bars * TICKS_PER_BAR;
@@ -209,20 +219,16 @@ static void tick_timer_cb(void *arg)
         s_st.phrase_progress = (cycle_ticks > 0) ? ((float)s_tick / (float)cycle_ticks) : 0.0f;
     }
 
-    /* Momentary Clap Roll macro (1/16th + 1/32nd) */
     if (s_st.macros[KO2_MACRO_CLAP_ROLL] && (s_tick % 12) == 0) {
         bool strong = (s_tick % 24) == 0;
         trigger_hit_locked(0, strong ? 7 : 8, strong ? 118 : 86, now_us);
     }
-
-    /* Momentary 1/16th Stutter macro */
     if (s_st.macros[KO2_MACRO_STUTTER] && (s_tick % 24) == 0) {
         uint8_t vel = ((s_tick % 48) == 0) ? 118 : 88;
         trigger_hit_locked(0, 9, vel, now_us);
         trigger_hit_locked(2, 7, (uint8_t)(vel - 10), now_us);
     }
 
-    /* Fire scheduled events for each Group Lane A..D */
     for (uint8_t g = 0; g < KO2_GROUPS; g++) {
         if (!is_lane_audible_locked(g)) continue;
         const ko2_section_t *sec = find_section_locked(song, s_st.lane_section[g]);
@@ -243,12 +249,8 @@ static void tick_timer_cb(void *arg)
             }
             if (eff_tick != local_tick) continue;
 
-            if (s_st.macros[KO2_MACRO_KICK_DROP] && g == 0 && (ev->pad == 10 || ev->pad == 11)) {
-                continue;
-            }
-            if (s_st.macros[KO2_MACRO_STUTTER] && g == 2 && (ev->pad == 10 || ev->pad == 11)) {
-                continue;
-            }
+            if (s_st.macros[KO2_MACRO_KICK_DROP] && g == 0 && (ev->pad == 10 || ev->pad == 11)) continue;
+            if (s_st.macros[KO2_MACRO_STUTTER] && g == 2 && (ev->pad == 10 || ev->pad == 11)) continue;
 
             float v = (float)ev->velocity * s_st.energy[g];
             if (s_st.macros[KO2_MACRO_KICK_DROP] && g == 1) v *= 0.55f;
@@ -263,29 +265,56 @@ static void tick_timer_cb(void *arg)
     s_tick++;
     bool is_bar_boundary = (s_tick % TICKS_PER_BAR) == 0;
     bool is_cycle_end = (s_tick >= cycle_ticks);
-    if (is_cycle_end) {
-        s_tick = 0;
-    }
+    if (is_cycle_end) s_tick = 0;
     if (is_bar_boundary) {
         bool allow_cue = (s_st.quantize_bars == 1) || is_cycle_end;
-        if (allow_cue) {
-            apply_queued_transitions_locked(song, is_cycle_end);
-        }
+        if (allow_cue) apply_queued_transitions_locked(song, is_cycle_end);
     }
 
     xSemaphoreGive(s_mux);
 }
 
+/* Handles BOTH physical EP-133 pads AND EP-136 K.O.-sidekick USB-MIDI controls! */
 static void on_external_midi_rx(const usb_midi_event_t *evt, void *ctx)
 {
     (void)ctx;
-    if (!evt || evt->type != MIDI_EVT_NOTE_ON) return;
-    uint8_t g = 0, p = 0;
-    if (ko2_midi_note_to_pad(evt->data1, &g, &p)) {
+    if (!evt) return;
+
+    if (evt->type == MIDI_EVT_NOTE_ON) {
+        uint8_t g = 0, p = 0;
+        if (ko2_midi_note_to_pad(evt->data1, &g, &p)) {
+            if (s_mux && xSemaphoreTake(s_mux, 0) == pdTRUE) {
+                s_st.pad_flash_ms[g][p - 1] = evt->timestamp_ms;
+                xSemaphoreGive(s_mux);
+            }
+        }
+    } else if (evt->type == MIDI_EVT_CC) {
+        /* EP-136 Sidekick mapping (Ch 3 CC1 Force Pad -> FX Y, Ch 1/2 CC7 Fader -> Group Energy) */
+        if (evt->channel == 2 && evt->data1 == 1) {
+            if (s_mux && xSemaphoreTake(s_mux, 0) == pdTRUE) {
+                s_st.fx_y = (float)evt->data2 / 127.0f;
+                xSemaphoreGive(s_mux);
+            }
+            usb_midi_send_cc(0, 13, evt->data2);
+        } else if (evt->data1 == 7 && evt->channel <= 1) {
+            float mult = 0.25f + 1.15f * ((float)evt->data2 / 127.0f);
+            if (s_mux && xSemaphoreTake(s_mux, 0) == pdTRUE) {
+                if (evt->channel == 0) { s_st.energy[0] = mult; s_st.energy[1] = mult; }
+                else { s_st.energy[2] = mult; s_st.energy[3] = mult; }
+                xSemaphoreGive(s_mux);
+            }
+        } else if (evt->data1 == 14 && evt->channel <= 1) {
+            ko2_seq_set_macro(evt->channel == 0 ? KO2_MACRO_STUTTER : KO2_MACRO_CLAP_ROLL, evt->data2 >= 64);
+        }
+    } else if (evt->type == MIDI_EVT_PITCH_BEND && evt->channel == 2) {
+        float nx = ((float)evt->pitch_bend + 8192.0f) / 16383.0f;
+        if (nx < 0.0f) nx = 0.0f;
+        if (nx > 1.0f) nx = 1.0f;
         if (s_mux && xSemaphoreTake(s_mux, 0) == pdTRUE) {
-            s_st.pad_flash_ms[g][p - 1] = evt->timestamp_ms;
+            s_st.fx_x = nx;
             xSemaphoreGive(s_mux);
         }
+        usb_midi_send_cc(0, 12, (uint8_t)roundf(nx * 127.0f));
     }
 }
 
@@ -319,7 +348,6 @@ void ko2_seq_init(void)
         .dispatch_method = ESP_TIMER_TASK,
     };
     ESP_ERROR_CHECK(esp_timer_create(&targs, &s_tick_timer));
-
     usb_midi_register_rx_callback(on_external_midi_rx, NULL);
 
     s_initialized = true;
@@ -329,8 +357,7 @@ void ko2_seq_init(void)
 void ko2_seq_rescan_setlist(void)
 {
     xSemaphoreTake(s_mux, portMAX_DELAY);
-    bool was_playing = s_st.is_playing;
-    if (was_playing) {
+    if (s_st.is_playing) {
         s_st.is_playing = false;
         esp_timer_stop(s_tick_timer);
     }
@@ -357,32 +384,19 @@ void ko2_seq_rescan_setlist(void)
     ESP_LOGI(TAG, "Setlist loaded: %u song(s)", (unsigned)s_setlist.count);
 }
 
-size_t ko2_seq_get_song_count(void)
-{
-    return s_setlist.count;
-}
-
-const ko2_song_t *ko2_seq_get_song(size_t idx)
-{
-    if (idx >= s_setlist.count) return NULL;
-    return s_setlist.songs[idx];
-}
-
+size_t ko2_seq_get_song_count(void) { return s_setlist.count; }
+const ko2_song_t *ko2_seq_get_song(size_t idx) { return (idx < s_setlist.count) ? s_setlist.songs[idx] : NULL; }
 const ko2_song_t *ko2_seq_get_active_song(void)
 {
-    if (s_st.active_song_idx < 0 || (size_t)s_st.active_song_idx >= s_setlist.count) return NULL;
-    return s_setlist.songs[s_st.active_song_idx];
+    return (s_st.active_song_idx >= 0 && (size_t)s_st.active_song_idx < s_setlist.count)
+               ? s_setlist.songs[s_st.active_song_idx] : NULL;
 }
 
 void ko2_seq_select_song(int idx)
 {
     uint8_t sysex_proj = 0;
     xSemaphoreTake(s_mux, portMAX_DELAY);
-    if (idx < 0 || (size_t)idx >= s_setlist.count) {
-        xSemaphoreGive(s_mux);
-        return;
-    }
-    /* Restore previous song's original Group A patterns if morphed */
+    if (idx < 0 || (size_t)idx >= s_setlist.count) { xSemaphoreGive(s_mux); return; }
     if (s_has_orig_a && s_st.active_song_idx >= 0 && (size_t)s_st.active_song_idx < s_setlist.count) {
         memcpy(s_setlist.songs[s_st.active_song_idx]->patterns[0], s_orig_group_a, sizeof(s_orig_group_a));
     }
@@ -405,17 +419,11 @@ void ko2_seq_select_song(int idx)
     memcpy(s_orig_group_a, song->patterns[0], sizeof(s_orig_group_a));
     s_has_orig_a = true;
 
-    if (s_st.is_playing) {
-        restart_timer_locked();
-    }
-    if (s_st.sysex_auto_switch && song->project_num >= 1 && song->project_num <= 9) {
-        sysex_proj = song->project_num;
-    }
+    if (s_st.is_playing) restart_timer_locked();
+    if (s_st.sysex_auto_switch && song->project_num >= 1 && song->project_num <= 9) sysex_proj = song->project_num;
     xSemaphoreGive(s_mux);
 
-    if (sysex_proj > 0) {
-        usb_midi_ep133_open_project(sysex_proj);
-    }
+    if (sysex_proj > 0) usb_midi_ep133_open_project(sysex_proj);
 }
 
 void ko2_seq_start(void)
@@ -446,11 +454,7 @@ void ko2_seq_stop(void)
     xSemaphoreGive(s_mux);
 }
 
-void ko2_seq_toggle_play(void)
-{
-    if (s_st.is_playing) ko2_seq_stop();
-    else ko2_seq_start();
-}
+void ko2_seq_toggle_play(void) { if (s_st.is_playing) ko2_seq_stop(); else ko2_seq_start(); }
 
 void ko2_seq_set_bpm(float bpm)
 {
@@ -458,6 +462,8 @@ void ko2_seq_set_bpm(float bpm)
     if (bpm > 200.0f) bpm = 200.0f;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_st.bpm = roundf(bpm * 2.0f) / 2.0f;
+    ko2_song_t *song = active_song_locked();
+    if (song) song->bpm = s_st.bpm;
     if (s_st.is_playing) restart_timer_locked();
     xSemaphoreGive(s_mux);
 }
@@ -467,10 +473,7 @@ void ko2_seq_tap_tempo(void)
     int64_t now = esp_timer_get_time();
     if (s_last_tap_us > 0) {
         int64_t diff = now - s_last_tap_us;
-        if (diff > 250000LL && diff < 1200000LL) {
-            float bpm = 60000000.0f / (float)diff;
-            ko2_seq_set_bpm(bpm);
-        }
+        if (diff > 250000LL && diff < 1200000LL) ko2_seq_set_bpm(60000000.0f / (float)diff);
     }
     s_last_tap_us = now;
 }
@@ -483,36 +486,16 @@ void ko2_seq_set_swing(uint8_t swing_ticks)
     xSemaphoreGive(s_mux);
 }
 
-void ko2_seq_set_perf_mode(ko2_perf_mode_t mode)
-{
-    xSemaphoreTake(s_mux, portMAX_DELAY);
-    s_st.perf_mode = mode;
-    xSemaphoreGive(s_mux);
-}
-
-void ko2_seq_set_quantize_bars(uint8_t bars)
-{
-    xSemaphoreTake(s_mux, portMAX_DELAY);
-    s_st.quantize_bars = (bars == 4) ? 4 : 1;
-    xSemaphoreGive(s_mux);
-}
-
-void ko2_seq_set_sysex_auto(bool enabled)
-{
-    xSemaphoreTake(s_mux, portMAX_DELAY);
-    s_st.sysex_auto_switch = enabled;
-    xSemaphoreGive(s_mux);
-}
+void ko2_seq_set_perf_mode(ko2_perf_mode_t mode) { xSemaphoreTake(s_mux, portMAX_DELAY); s_st.perf_mode = mode; xSemaphoreGive(s_mux); }
+void ko2_seq_set_quantize_bars(uint8_t bars) { xSemaphoreTake(s_mux, portMAX_DELAY); s_st.quantize_bars = (bars == 4) ? 4 : 1; xSemaphoreGive(s_mux); }
+void ko2_seq_set_sysex_auto(bool enabled) { xSemaphoreTake(s_mux, portMAX_DELAY); s_st.sysex_auto_switch = enabled; xSemaphoreGive(s_mux); }
 
 void ko2_seq_cue_section(uint8_t sec_1_based)
 {
     xSemaphoreTake(s_mux, portMAX_DELAY);
     if (!s_st.is_playing) {
         s_st.active_section = sec_1_based;
-        for (int g = 0; g < KO2_GROUPS; g++) {
-            s_st.lane_section[g] = sec_1_based;
-            s_st.queued_lane[g] = 0;
-        }
+        for (int g = 0; g < KO2_GROUPS; g++) { s_st.lane_section[g] = sec_1_based; s_st.queued_lane[g] = 0; }
         s_st.queued_section = 0;
     } else {
         s_st.queued_section = sec_1_based;
@@ -535,40 +518,19 @@ void ko2_seq_cue_lane(uint8_t group_idx, uint8_t sec_1_based)
     xSemaphoreGive(s_mux);
 }
 
-void ko2_seq_toggle_mute(uint8_t group_idx)
+void ko2_seq_toggle_mute(uint8_t g) { if (g >= KO2_GROUPS) return; xSemaphoreTake(s_mux, portMAX_DELAY); s_st.muted[g] = !s_st.muted[g]; xSemaphoreGive(s_mux); }
+void ko2_seq_toggle_solo(uint8_t g) { if (g >= KO2_GROUPS) return; xSemaphoreTake(s_mux, portMAX_DELAY); s_st.soloed[g] = !s_st.soloed[g]; xSemaphoreGive(s_mux); }
+void ko2_seq_cycle_energy(uint8_t g)
 {
-    if (group_idx >= KO2_GROUPS) return;
+    if (g >= KO2_GROUPS) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
-    s_st.muted[group_idx] = !s_st.muted[group_idx];
+    float e = s_st.energy[g];
+    if (e < 0.7f) s_st.energy[g] = 1.0f;
+    else if (e < 1.15f) s_st.energy[g] = 1.35f;
+    else s_st.energy[g] = 0.55f;
     xSemaphoreGive(s_mux);
 }
-
-void ko2_seq_toggle_solo(uint8_t group_idx)
-{
-    if (group_idx >= KO2_GROUPS) return;
-    xSemaphoreTake(s_mux, portMAX_DELAY);
-    s_st.soloed[group_idx] = !s_st.soloed[group_idx];
-    xSemaphoreGive(s_mux);
-}
-
-void ko2_seq_cycle_energy(uint8_t group_idx)
-{
-    if (group_idx >= KO2_GROUPS) return;
-    xSemaphoreTake(s_mux, portMAX_DELAY);
-    float e = s_st.energy[group_idx];
-    if (e < 0.7f) s_st.energy[group_idx] = 1.0f;
-    else if (e < 1.15f) s_st.energy[group_idx] = 1.35f;
-    else s_st.energy[group_idx] = 0.55f;
-    xSemaphoreGive(s_mux);
-}
-
-void ko2_seq_set_macro(ko2_macro_t macro, bool active)
-{
-    if (macro >= KO2_MACRO_COUNT) return;
-    xSemaphoreTake(s_mux, portMAX_DELAY);
-    s_st.macros[macro] = active;
-    xSemaphoreGive(s_mux);
-}
+void ko2_seq_set_macro(ko2_macro_t m, bool active) { if (m >= KO2_MACRO_COUNT) return; xSemaphoreTake(s_mux, portMAX_DELAY); s_st.macros[m] = active; xSemaphoreGive(s_mux); }
 
 void ko2_seq_set_fx_xy(float x, float y)
 {
@@ -592,7 +554,7 @@ void ko2_seq_set_fx_xy(float x, float y)
     usb_midi_emit_internal_event(&ey);
 }
 
-static void add_morph_ev(ko2_pattern_t *p, uint16_t tick, uint8_t pad, uint8_t vel)
+static void add_pat_ev(ko2_pattern_t *p, uint16_t tick, uint8_t pad, uint8_t vel)
 {
     if (p->event_count >= KO2_MAX_EVENTS) return;
     ko2_note_event_t *e = &p->events[p->event_count++];
@@ -607,27 +569,18 @@ void ko2_seq_morph_genre(ko2_genre_morph_t genre)
 {
     xSemaphoreTake(s_mux, portMAX_DELAY);
     ko2_song_t *song = active_song_locked();
-    if (!song) {
-        xSemaphoreGive(s_mux);
-        return;
-    }
+    if (!song) { xSemaphoreGive(s_mux); return; }
     s_st.active_morph = genre;
     if (genre == KO2_MORPH_ORIGINAL) {
-        if (s_has_orig_a) {
-            memcpy(song->patterns[0], s_orig_group_a, sizeof(s_orig_group_a));
-        }
+        if (s_has_orig_a) memcpy(song->patterns[0], s_orig_group_a, sizeof(s_orig_group_a));
         xSemaphoreGive(s_mux);
         return;
     }
 
     for (int si = 0; si < song->section_count; si++) {
         uint8_t sec_idx = song->sections[si].index;
-        uint8_t pat_num = song->sections[si].patterns[0];
-        if (pat_num == 0 || pat_num >= KO2_MAX_PATTERNS) {
-            pat_num = (sec_idx < KO2_MAX_PATTERNS) ? sec_idx : 1;
-            song->sections[si].patterns[0] = pat_num;
-        }
-        ko2_pattern_t *p = &song->patterns[0][pat_num];
+        ko2_pattern_t *p = ensure_pattern_locked(song, sec_idx, 0);
+        if (!p) continue;
         memset(p, 0, sizeof(*p));
         p->bars = 4;
 
@@ -635,54 +588,36 @@ void ko2_seq_morph_genre(ko2_genre_morph_t genre)
             uint16_t bo = (uint16_t)(bar * 384);
             if (genre == KO2_MORPH_BERLIN_TECHNO) {
                 if (sec_idx != 3) {
-                    add_morph_ev(p, bo + 0, 10, 127);
-                    add_morph_ev(p, bo + 96, 10, 127);
-                    add_morph_ev(p, bo + 192, 10, 127);
-                    add_morph_ev(p, bo + 288, 10, 127);
+                    add_pat_ev(p, bo + 0, 10, 127); add_pat_ev(p, bo + 96, 10, 127);
+                    add_pat_ev(p, bo + 192, 10, 127); add_pat_ev(p, bo + 288, 10, 127);
                 }
-                if (sec_idx >= 2) {
-                    add_morph_ev(p, bo + 96, 7, 118);
-                    add_morph_ev(p, bo + 288, 7, 118);
-                }
-                add_morph_ev(p, bo + 48, (sec_idx == 4) ? 4 : 6, 104);
-                add_morph_ev(p, bo + 144, (sec_idx == 4) ? 4 : 6, 104);
-                add_morph_ev(p, bo + 240, (sec_idx == 4) ? 4 : 6, 104);
-                add_morph_ev(p, bo + 336, (sec_idx == 4) ? 4 : 6, 104);
+                if (sec_idx >= 2) { add_pat_ev(p, bo + 96, 7, 118); add_pat_ev(p, bo + 288, 7, 118); }
+                add_pat_ev(p, bo + 48, (sec_idx == 4) ? 4 : 6, 104);
+                add_pat_ev(p, bo + 144, (sec_idx == 4) ? 4 : 6, 104);
+                add_pat_ev(p, bo + 240, (sec_idx == 4) ? 4 : 6, 104);
+                add_pat_ev(p, bo + 336, (sec_idx == 4) ? 4 : 6, 104);
             } else if (genre == KO2_MORPH_DETROIT_ELECTRO || genre == KO2_MORPH_ACID_ELECTRO) {
                 if (sec_idx != 3) {
-                    add_morph_ev(p, bo + 0, 10, 126);
-                    add_morph_ev(p, bo + 144, 10, 126);
-                    add_morph_ev(p, bo + 240, 10, 126);
-                    if (bar % 2 == 1) add_morph_ev(p, bo + 312, 10, 120);
+                    add_pat_ev(p, bo + 0, 10, 126); add_pat_ev(p, bo + 144, 10, 126); add_pat_ev(p, bo + 240, 10, 126);
+                    if (bar % 2 == 1) add_pat_ev(p, bo + 312, 10, 120);
                 }
-                add_morph_ev(p, bo + 96, 7, 124);
-                add_morph_ev(p, bo + 288, 7, 124);
-                for (int i = 0; i < 16; i += 2) {
-                    add_morph_ev(p, (uint16_t)(bo + i * 24), (i == 6 || i == 14) ? 6 : 5, 92);
-                }
+                add_pat_ev(p, bo + 96, 7, 124); add_pat_ev(p, bo + 288, 7, 124);
+                for (int i = 0; i < 16; i += 2) add_pat_ev(p, (uint16_t)(bo + i * 24), (i == 6 || i == 14) ? 6 : 5, 92);
             } else if (genre == KO2_MORPH_DUB_TECHNO) {
                 if (sec_idx != 3) {
-                    add_morph_ev(p, bo + 0, 10, 118);
-                    add_morph_ev(p, bo + 96, 10, 118);
-                    add_morph_ev(p, bo + 192, 10, 118);
-                    add_morph_ev(p, bo + 288, 10, 118);
+                    add_pat_ev(p, bo + 0, 10, 118); add_pat_ev(p, bo + 96, 10, 118);
+                    add_pat_ev(p, bo + 192, 10, 118); add_pat_ev(p, bo + 288, 10, 118);
                 }
-                add_morph_ev(p, bo + 288, 7, 104);
-                add_morph_ev(p, bo + 48, 5, 78);
-                add_morph_ev(p, bo + 144, 5, 78);
-                add_morph_ev(p, bo + 240, 5, 78);
-                add_morph_ev(p, bo + 336, 5, 78);
-            } else { /* BREAKBEAT */
+                add_pat_ev(p, bo + 288, 7, 104);
+                add_pat_ev(p, bo + 48, 5, 78); add_pat_ev(p, bo + 144, 5, 78);
+                add_pat_ev(p, bo + 240, 5, 78); add_pat_ev(p, bo + 336, 5, 78);
+            } else {
                 if (sec_idx != 3) {
-                    add_morph_ev(p, bo + 0, 10, 124);
-                    add_morph_ev(p, bo + 144, 10, 120);
-                    add_morph_ev(p, bo + 216, 10, 124);
-                    add_morph_ev(p, bo + 336, 10, 116);
+                    add_pat_ev(p, bo + 0, 10, 124); add_pat_ev(p, bo + 144, 10, 120);
+                    add_pat_ev(p, bo + 216, 10, 124); add_pat_ev(p, bo + 336, 10, 116);
                 }
-                add_morph_ev(p, bo + 96, 7, 122);
-                add_morph_ev(p, bo + 288, 7, 122);
-                add_morph_ev(p, bo + 168, 8, 88);
-                add_morph_ev(p, bo + 360, 8, 88);
+                add_pat_ev(p, bo + 96, 7, 122); add_pat_ev(p, bo + 288, 7, 122);
+                add_pat_ev(p, bo + 168, 8, 88); add_pat_ev(p, bo + 360, 8, 88);
             }
         }
     }
@@ -695,7 +630,6 @@ void ko2_seq_morph_genre(ko2_genre_morph_t genre)
         s_st.bpm = 136.0f;
     }
     if (s_st.is_playing) restart_timer_locked();
-
     xSemaphoreGive(s_mux);
 }
 
@@ -712,6 +646,210 @@ void ko2_seq_panic(void)
     memset(s_offs, 0, sizeof(s_offs));
     usb_midi_send_all_notes_off();
     xSemaphoreGive(s_mux);
+}
+
+/* -------------------- Android 16-Step Inline Editor & Composer -------------------- */
+
+bool ko2_seq_get_step_hit(uint8_t sec_1_4, uint8_t grp_0_3, uint8_t bar_0_3, uint8_t pad_1_12, uint8_t step_0_15)
+{
+    if (grp_0_3 >= KO2_GROUPS || bar_0_3 >= 4 || pad_1_12 < 1 || pad_1_12 > 12 || step_0_15 >= 16) return false;
+    bool found = false;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    ko2_song_t *song = active_song_locked();
+    if (song) {
+        const ko2_section_t *sec = find_section_locked(song, sec_1_4);
+        if (sec) {
+            uint8_t pidx = sec->patterns[grp_0_3];
+            if (pidx > 0 && pidx < KO2_MAX_PATTERNS) {
+                const ko2_pattern_t *pat = &song->patterns[grp_0_3][pidx];
+                uint16_t target = (uint16_t)(bar_0_3 * TICKS_PER_BAR + step_0_15 * TICKS_PER_16TH);
+                for (uint16_t i = 0; i < pat->event_count; i++) {
+                    if (pat->events[i].pad == pad_1_12 &&
+                        pat->events[i].tick >= target && pat->events[i].tick < target + TICKS_PER_16TH) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    xSemaphoreGive(s_mux);
+    return found;
+}
+
+bool ko2_seq_toggle_step_hit(uint8_t sec_1_4, uint8_t grp_0_3, uint8_t bar_0_3, uint8_t pad_1_12, uint8_t step_0_15)
+{
+    if (grp_0_3 >= KO2_GROUPS || bar_0_3 >= 4 || pad_1_12 < 1 || pad_1_12 > 12 || step_0_15 >= 16) return false;
+    bool now_on = false;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    ko2_song_t *song = active_song_locked();
+    ko2_pattern_t *pat = ensure_pattern_locked(song, sec_1_4, grp_0_3);
+    if (pat) {
+        uint16_t target = (uint16_t)(bar_0_3 * TICKS_PER_BAR + step_0_15 * TICKS_PER_16TH);
+        int found_idx = -1;
+        for (uint16_t i = 0; i < pat->event_count; i++) {
+            if (pat->events[i].pad == pad_1_12 &&
+                pat->events[i].tick >= target && pat->events[i].tick < target + TICKS_PER_16TH) {
+                found_idx = (int)i;
+                break;
+            }
+        }
+        if (found_idx >= 0) {
+            for (uint16_t j = (uint16_t)found_idx; j + 1 < pat->event_count; j++) {
+                pat->events[j] = pat->events[j + 1];
+            }
+            pat->event_count--;
+            now_on = false;
+        } else if (pat->event_count < KO2_MAX_EVENTS) {
+            add_pat_ev(pat, target, pad_1_12, 118);
+            now_on = true;
+            if (grp_0_3 == 0 && s_has_orig_a) memcpy(s_orig_group_a, song->patterns[0], sizeof(s_orig_group_a));
+        }
+    }
+    xSemaphoreGive(s_mux);
+    return now_on;
+}
+
+void ko2_seq_copy_bar1_to_all(uint8_t sec_1_4, uint8_t grp_0_3)
+{
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    ko2_song_t *song = active_song_locked();
+    ko2_pattern_t *pat = ensure_pattern_locked(song, sec_1_4, grp_0_3);
+    if (pat) {
+        ko2_note_event_t bar0[64];
+        uint16_t b0_cnt = 0;
+        for (uint16_t i = 0; i < pat->event_count && b0_cnt < 64; i++) {
+            if (pat->events[i].tick < TICKS_PER_BAR) bar0[b0_cnt++] = pat->events[i];
+        }
+        pat->event_count = 0;
+        pat->bars = 4;
+        for (int b = 0; b < 4; b++) {
+            for (uint16_t i = 0; i < b0_cnt && pat->event_count < KO2_MAX_EVENTS; i++) {
+                ko2_note_event_t ev = bar0[i];
+                ev.tick = (uint16_t)(ev.tick + b * TICKS_PER_BAR);
+                pat->events[pat->event_count++] = ev;
+            }
+        }
+    }
+    xSemaphoreGive(s_mux);
+}
+
+void ko2_seq_clear_bar(uint8_t sec_1_4, uint8_t grp_0_3, uint8_t bar_0_3)
+{
+    if (bar_0_3 >= 4) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    ko2_song_t *song = active_song_locked();
+    ko2_pattern_t *pat = ensure_pattern_locked(song, sec_1_4, grp_0_3);
+    if (pat) {
+        uint16_t lo = (uint16_t)(bar_0_3 * TICKS_PER_BAR);
+        uint16_t hi = (uint16_t)(lo + TICKS_PER_BAR);
+        uint16_t w = 0;
+        for (uint16_t i = 0; i < pat->event_count; i++) {
+            if (pat->events[i].tick < lo || pat->events[i].tick >= hi) {
+                pat->events[w++] = pat->events[i];
+            }
+        }
+        pat->event_count = w;
+    }
+    xSemaphoreGive(s_mux);
+}
+
+/* -------------------- Bjorklund Euclidean & Strudel Live Presets -------------------- */
+
+static bool euclid_hit(int step, int pulses, int steps, int rot)
+{
+    if (pulses <= 0 || steps <= 0) return false;
+    if (pulses >= steps) return true;
+    int s = (step + steps - (rot % steps)) % steps;
+    return (((s * pulses) % steps) < pulses);
+}
+
+void ko2_seq_apply_euclidean(uint8_t sec_1_4,
+                             uint8_t kick_k, uint8_t clap_k, uint8_t hat_k,
+                             uint8_t bass_k, uint8_t synth_k, uint8_t rot)
+{
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    ko2_song_t *song = active_song_locked();
+    if (!song) { xSemaphoreGive(s_mux); return; }
+
+    ko2_pattern_t *pa = ensure_pattern_locked(song, sec_1_4, 0);
+    ko2_pattern_t *pb = ensure_pattern_locked(song, sec_1_4, 1);
+    ko2_pattern_t *pc = ensure_pattern_locked(song, sec_1_4, 2);
+    if (pa) { memset(pa, 0, sizeof(*pa)); pa->bars = 4; }
+    if (pb) { memset(pb, 0, sizeof(*pb)); pb->bars = 4; }
+    if (pc) { memset(pc, 0, sizeof(*pc)); pc->bars = 4; }
+
+    for (int bar = 0; bar < 4; bar++) {
+        uint16_t bo = (uint16_t)(bar * TICKS_PER_BAR);
+        for (int st = 0; st < 16; st++) {
+            uint16_t t = (uint16_t)(bo + st * TICKS_PER_16TH);
+            if (pa) {
+                if (euclid_hit(st, kick_k, 16, 0)) add_pat_ev(pa, t, 10, 126);
+                if (euclid_hit(st, clap_k, 16, 4)) add_pat_ev(pa, t, 7, 118);
+                if (euclid_hit(st, hat_k, 16, rot)) add_pat_ev(pa, t, (st % 4 == 2) ? 6 : 5, 92);
+            }
+            if (pb && euclid_hit(st, bass_k, 16, rot)) {
+                add_pat_ev(pb, t, (uint8_t)(10 + ((st + bar) % 3)), 114);
+            }
+            if (pc && euclid_hit(st, synth_k, 16, (rot + 2) % 16)) {
+                add_pat_ev(pc, t, (uint8_t)(7 + ((st + bar) % 3)), 106);
+            }
+        }
+    }
+    xSemaphoreGive(s_mux);
+}
+
+void ko2_seq_apply_strudel_preset(uint8_t sec_1_4, int preset_id)
+{
+    switch (preset_id) {
+    case 0: ko2_seq_apply_euclidean(sec_1_4, 4, 2, 8, 5, 3, 2); ko2_seq_set_bpm(136.0f); break; /* Berlin 4x4 */
+    case 1: ko2_seq_apply_euclidean(sec_1_4, 3, 2, 11, 5, 4, 1); ko2_seq_set_bpm(140.0f); break; /* Detroit */
+    case 2: ko2_seq_apply_euclidean(sec_1_4, 4, 2, 12, 7, 5, 3); ko2_seq_set_bpm(142.0f); break; /* Acid 303 */
+    case 3: ko2_seq_apply_euclidean(sec_1_4, 5, 3, 7, 5, 3, 2); ko2_seq_set_bpm(132.0f); break;  /* Poly Euclid */
+    case 4: ko2_seq_apply_euclidean(sec_1_4, 5, 4, 13, 4, 3, 5); ko2_seq_set_bpm(152.0f); break; /* Jungle Break */
+    default: ko2_seq_apply_euclidean(sec_1_4, 4, 1, 6, 3, 2, 2); ko2_seq_set_bpm(124.0f); break; /* Dub Minimal */
+    }
+}
+
+int ko2_seq_create_new_song(const char *title, float bpm, uint8_t proj_num, int style)
+{
+    ko2_song_t *s = ko2_song_create_new(title, bpm, proj_num, style);
+    if (!s) return -1;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    if (s_setlist.count >= KO2_MAX_SONGS) {
+        free(s);
+        xSemaphoreGive(s_mux);
+        return -1;
+    }
+    int idx = (int)s_setlist.count;
+    s_setlist.songs[s_setlist.count++] = s;
+    xSemaphoreGive(s_mux);
+    ko2_seq_select_song(idx);
+    return idx;
+}
+
+esp_err_t ko2_seq_save_active_song_to_sd(char *out_path, size_t out_len)
+{
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    ko2_song_t *song = active_song_locked();
+    if (!song) { xSemaphoreGive(s_mux); return ESP_ERR_INVALID_STATE; }
+
+    char safe[48] = { 0 };
+    size_t j = 0;
+    for (size_t i = 0; song->title[i] != '\0' && j + 1 < sizeof(safe); i++) {
+        char c = song->title[i];
+        safe[j++] = (isalnum((unsigned char)c) || c == '-' || c == '_') ? c : '_';
+    }
+    if (j == 0) snprintf(safe, sizeof(safe), "KO2_Song");
+
+    char path[SD_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s.ppak", sd_storage_packs_dir(), safe);
+    esp_err_t err = ko2_save_song_ppak(song, path);
+    if (err == ESP_OK && out_path && out_len > 0) {
+        snprintf(out_path, out_len, "%s", path);
+    }
+    xSemaphoreGive(s_mux);
+    return err;
 }
 
 void ko2_seq_get_snapshot(ko2_seq_snapshot_t *out)

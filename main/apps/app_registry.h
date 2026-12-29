@@ -8,6 +8,7 @@ extern "C" {
 
 const app_desc_t *app_ko2_live_desc(void);
 const app_desc_t *app_vj_clips_desc(void);
+const app_desc_t *app_file_explorer_desc(void);
 const app_desc_t *app_board_setup_desc(void);
 const app_desc_t *app_fuzzy_techno_desc(void);
 const app_desc_t *app_photo_frame_desc(void);

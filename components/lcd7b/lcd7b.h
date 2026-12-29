@@ -2,6 +2,7 @@
 #pragma once
 
 #include "esp_board_manager_includes.h"
+#include "sdmmc_cmd.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -17,6 +18,8 @@ esp_err_t lcd7b_backlight_on(void);
 esp_codec_dev_handle_t lcd7b_codec(bool microphone);
 #if CONFIG_ESP_BOARD_DEV_FS_FAT_SUPPORT
 esp_err_t lcd7b_mount_media(void);
+esp_err_t lcd7b_mount_media_ex(bool format_if_failed, sdmmc_card_t **out_card);
+esp_err_t lcd7b_unmount_media(sdmmc_card_t *card);
 #endif
 
 #ifdef __cplusplus

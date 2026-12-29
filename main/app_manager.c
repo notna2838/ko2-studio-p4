@@ -10,7 +10,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 
-#define APP_COUNT 7
+#define APP_COUNT 8
 
 static const app_desc_t *s_apps[APP_COUNT];
 static const app_desc_t *s_current_app = NULL;
@@ -474,11 +474,12 @@ void app_manager_init(void)
 {
     s_apps[0] = app_ko2_live_desc();
     s_apps[1] = app_vj_clips_desc();
-    s_apps[2] = app_board_setup_desc();
-    s_apps[3] = app_fuzzy_techno_desc();
-    s_apps[4] = app_photo_frame_desc();
-    s_apps[5] = app_wave_sim_desc();
-    s_apps[6] = app_jellyfin_desc();
+    s_apps[2] = app_file_explorer_desc();
+    s_apps[3] = app_board_setup_desc();
+    s_apps[4] = app_fuzzy_techno_desc();
+    s_apps[5] = app_photo_frame_desc();
+    s_apps[6] = app_wave_sim_desc();
+    s_apps[7] = app_jellyfin_desc();
 
     lv_obj_t *scr = lv_screen_active();
     lv_obj_clean(scr);

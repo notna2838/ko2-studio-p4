@@ -94,7 +94,9 @@ esp_codec_dev_handle_t lcd7b_codec(bool microphone)
 }
 
 #if CONFIG_ESP_BOARD_DEV_FS_FAT_SUPPORT
-esp_err_t lcd7b_mount_media(void)
+static sd_pwr_ctrl_handle_t s_sd_pwr_hdl = NULL;
+
+esp_err_t lcd7b_mount_media_ex(bool format_if_failed, sdmmc_card_t **out_card)
 {
     // The player uses slot 0 via IO_MUX and the on-chip LDO only. Do not
     // toggle the factory SD power GPIO or enable internal pull-ups here.
@@ -103,18 +105,37 @@ esp_err_t lcd7b_mount_media(void)
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = fs->sub_cfg.sdmmc.slot;
     host.max_freq_khz = fs->frequency;
-    sd_pwr_ctrl_ldo_config_t power = { .ldo_chan_id = fs->sub_cfg.sdmmc.ldo_chan_id };
-    ESP_RETURN_ON_ERROR(sd_pwr_ctrl_new_on_chip_ldo(&power, &host.pwr_ctrl_handle), TAG, "SD LDO");
+    if (s_sd_pwr_hdl == NULL) {
+        sd_pwr_ctrl_ldo_config_t power = { .ldo_chan_id = fs->sub_cfg.sdmmc.ldo_chan_id };
+        ESP_RETURN_ON_ERROR(sd_pwr_ctrl_new_on_chip_ldo(&power, &s_sd_pwr_hdl), TAG, "SD LDO");
+    }
+    host.pwr_ctrl_handle = s_sd_pwr_hdl;
     sdmmc_slot_config_t slot = {
         .cd = SDMMC_SLOT_NO_CD, .wp = SDMMC_SLOT_NO_WP,
         .width = fs->sub_cfg.sdmmc.bus_width, .flags = 0,
     };
     esp_vfs_fat_sdmmc_mount_config_t mount = {
-        .max_files = fs->vfs_config.max_files,
-        .format_if_mount_failed = fs->vfs_config.format_if_mount_failed,
+        .max_files = 16,
+        .format_if_mount_failed = format_if_failed,
         .allocation_unit_size = 64 * 1024,
     };
-    sdmmc_card_t *card;
-    return esp_vfs_fat_sdmmc_mount(fs->mount_point, &host, &slot, &mount, &card);
+    sdmmc_card_t *card = NULL;
+    esp_err_t err = esp_vfs_fat_sdmmc_mount(fs->mount_point, &host, &slot, &mount, &card);
+    if (err == ESP_OK && out_card != NULL) {
+        *out_card = card;
+    }
+    return err;
+}
+
+esp_err_t lcd7b_mount_media(void)
+{
+    return lcd7b_mount_media_ex(false, NULL);
+}
+
+esp_err_t lcd7b_unmount_media(sdmmc_card_t *card)
+{
+    dev_fs_fat_config_t *fs;
+    ESP_RETURN_ON_ERROR(esp_board_manager_get_device_config("fs_sdcard", (void **)&fs), TAG, "SD config");
+    return esp_vfs_fat_sdcard_unmount(fs->mount_point, card);
 }
 #endif
