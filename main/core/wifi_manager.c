@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "cJSON.h"
@@ -15,6 +16,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_sntp.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
 #include "freertos/FreeRTOS.h"
@@ -26,12 +28,15 @@
 static const char *TAG = "wifi_mgr";
 
 #define NVS_NS_WIFI        "ko2_wifi"
+#define NVS_NS_JELLYFIN    "ko2_jf"
 #define DEFAULT_SYNOLOGY   "http://192.168.178.193:8133"
+#define DEFAULT_JELLYFIN   "http://192.168.178.193:8096"
 
 static SemaphoreHandle_t s_mux = NULL;
 static wifi_mgr_status_t s_status;
 static httpd_handle_t s_httpd = NULL;
 static bool s_wifi_started = false;
+static bool s_sntp_started = false;
 static bool s_sync_busy = false;
 static bool s_want_connect = false;
 static int s_retry_cnt = 0;
@@ -173,6 +178,11 @@ static const char *WEB_STUDIO_HTML =
     "<button class='warn' onclick='fmt()'>FORMAT FAT32</button>"
     "<input id='gkey' type='password' placeholder='Optional Gemini API Key'>"
     "<button class='sec' onclick='saveKey()'>SAVE AI KEY</button>"
+    "</div><div class='row' style='margin-top:8px'>"
+    "<input id='jfurl' type='text' placeholder='Jellyfin URL (http://192.168.178.193:8096)' style='min-width:250px'>"
+    "<input id='jfusr' type='text' placeholder='Jellyfin User' style='width:120px'>"
+    "<input id='jftok' type='password' placeholder='Jellyfin API Key / Token' style='min-width:190px'>"
+    "<button class='sec' onclick='saveJf()'>SAVE JELLYFIN</button>"
     "</div><div id='st'>Ready.</div></div>"
     "<div class='card'><div class='row' style='justify-content:space-between'>"
     "<strong id='curpath'>/</strong><button onclick='upDir()'>.. UP</button></div>"
@@ -209,7 +219,9 @@ static const char *WEB_STUDIO_HTML =
     "async function syncNas(){ document.getElementById('st').textContent='Syncing Synology...'; const r=await fetch('/api/sync-synology',{method:'POST'}); document.getElementById('st').textContent=await r.text(); }"
     "async function fmt(){ if(!confirm('Format SD card to FAT32 and recreate folders?')) return; const r=await fetch('/api/format-sd',{method:'POST'}); document.getElementById('st').textContent=await r.text(); go('/'); }"
     "async function saveKey(){ const k=document.getElementById('gkey').value.trim(); const r=await fetch('/api/ai-key',{method:'POST',body:k}); document.getElementById('st').textContent=await r.text(); document.getElementById('gkey').value=''; }"
-    "go('/');"
+    "async function saveJf(){ const body=JSON.stringify({url:document.getElementById('jfurl').value.trim(),user:document.getElementById('jfusr').value.trim(),token:document.getElementById('jftok').value.trim()}); const r=await fetch('/api/jellyfin-cfg',{method:'POST',headers:{'Content-Type':'application/json'},body}); document.getElementById('st').textContent=await r.text(); }"
+    "async function loadJf(){ try{ const r=await fetch('/api/jellyfin-cfg'); const d=await r.json(); if(d.url) document.getElementById('jfurl').value=d.url; if(d.user) document.getElementById('jfusr').value=d.user; }catch(e){} }"
+    "go('/'); loadJf();"
     "</script></body></html>";
 
 static esp_err_t http_root_get(httpd_req_t *req)
@@ -391,6 +403,66 @@ static esp_err_t http_ai_key_post(httpd_req_t *req)
     }
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS write failed");
     return ESP_FAIL;
+}
+
+static esp_err_t http_jellyfin_cfg_get(httpd_req_t *req)
+{
+    jellyfin_cfg_t cfg = { 0 };
+    wifi_manager_get_jellyfin_cfg(&cfg);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "url", cfg.url);
+    cJSON_AddStringToObject(root, "user", cfg.user);
+    cJSON_AddBoolToObject(root, "has_token", cfg.token[0] != '\0');
+    cJSON_AddStringToObject(root, "user_id", cfg.user_id);
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send(req, json ? json : "{}", HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return err;
+}
+
+static esp_err_t http_jellyfin_cfg_post(httpd_req_t *req)
+{
+    char body[512] = { 0 };
+    if (req->content_len <= 0 || req->content_len >= sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad JSON body");
+        return ESP_FAIL;
+    }
+    int r = httpd_req_recv(req, body, req->content_len);
+    if (r <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Read failed");
+        return ESP_FAIL;
+    }
+    body[r] = '\0';
+
+    cJSON *j = cJSON_Parse(body);
+    if (!j) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+    jellyfin_cfg_t cfg = { 0 };
+    wifi_manager_get_jellyfin_cfg(&cfg);
+    cJSON *ju = cJSON_GetObjectItem(j, "url");
+    cJSON *jn = cJSON_GetObjectItem(j, "user");
+    cJSON *jt = cJSON_GetObjectItem(j, "token");
+    cJSON *ji = cJSON_GetObjectItem(j, "user_id");
+    if (cJSON_IsString(ju) && ju->valuestring[0]) {
+        snprintf(cfg.url, sizeof(cfg.url), "%s", ju->valuestring);
+        size_t ul = strlen(cfg.url);
+        while (ul > 1 && cfg.url[ul - 1] == '/') cfg.url[--ul] = '\0';
+    }
+    if (cJSON_IsString(jn)) snprintf(cfg.user, sizeof(cfg.user), "%s", jn->valuestring);
+    if (cJSON_IsString(jt) && jt->valuestring[0]) snprintf(cfg.token, sizeof(cfg.token), "%s", jt->valuestring);
+    if (cJSON_IsString(ji)) snprintf(cfg.user_id, sizeof(cfg.user_id), "%s", ji->valuestring);
+    cJSON_Delete(j);
+
+    if (wifi_manager_set_jellyfin_cfg(&cfg) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS write failed");
+        return ESP_FAIL;
+    }
+    httpd_resp_sendstr(req, "Jellyfin settings saved! Open Jellyfin app on ESP32-P4.");
+    return ESP_OK;
 }
 
 /* -------------------- Embedded WebDAV Server (/dav -> Windows Explorer Z:\) -------------------- */
@@ -757,7 +829,7 @@ static void start_http_server(void)
 {
     if (s_httpd != NULL) return;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 24;
+    cfg.max_uri_handlers = 28;
     cfg.stack_size = 10240;
     cfg.recv_wait_timeout = 25;
     cfg.send_wait_timeout = 25;
@@ -776,6 +848,8 @@ static void start_http_server(void)
     static const httpd_uri_t u_sync      = { .uri = "/api/sync-synology", .method = HTTP_POST,      .handler = http_sync_synology_post };
     static const httpd_uri_t u_fmt       = { .uri = "/api/format-sd",     .method = HTTP_POST,      .handler = http_format_sd_post };
     static const httpd_uri_t u_aikey     = { .uri = "/api/ai-key",        .method = HTTP_POST,      .handler = http_ai_key_post };
+    static const httpd_uri_t u_jf_get    = { .uri = "/api/jellyfin-cfg",  .method = HTTP_GET,       .handler = http_jellyfin_cfg_get };
+    static const httpd_uri_t u_jf_post   = { .uri = "/api/jellyfin-cfg",  .method = HTTP_POST,      .handler = http_jellyfin_cfg_post };
 
     /* WebDAV endpoints for native Windows File Explorer drive mapping (http://<IP>/dav) */
     static const httpd_uri_t u_dav_opt   = { .uri = "/dav*", .method = HTTP_OPTIONS,   .handler = dav_options_handler };
@@ -799,6 +873,8 @@ static void start_http_server(void)
     httpd_register_uri_handler(s_httpd, &u_sync);
     httpd_register_uri_handler(s_httpd, &u_fmt);
     httpd_register_uri_handler(s_httpd, &u_aikey);
+    httpd_register_uri_handler(s_httpd, &u_jf_get);
+    httpd_register_uri_handler(s_httpd, &u_jf_post);
 
     httpd_register_uri_handler(s_httpd, &u_dav_opt);
     httpd_register_uri_handler(s_httpd, &u_dav_pf);
@@ -966,6 +1042,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_status.rssi = rssi;
         xSemaphoreGive(s_mux);
         ESP_LOGI(TAG, "Wi-Fi 6 connected: IP=%s RSSI=%d", s_status.ip_str, rssi);
+        if (!s_sntp_started) {
+            s_sntp_started = true;
+            setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+            tzset();
+            esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+            esp_sntp_setservername(0, "pool.ntp.org");
+            esp_sntp_init();
+        }
         start_http_server();
     }
 }
@@ -1158,4 +1242,38 @@ esp_err_t wifi_manager_set_synology_url(const char *url)
         nvs_close(h);
     }
     return ESP_OK;
+}
+
+void wifi_manager_get_jellyfin_cfg(jellyfin_cfg_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->url, sizeof(out->url), "%s", DEFAULT_JELLYFIN);
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_JELLYFIN, NVS_READONLY, &h) == ESP_OK) {
+        size_t l = sizeof(out->url);
+        if (nvs_get_str(h, "url", out->url, &l) != ESP_OK || !out->url[0]) {
+            snprintf(out->url, sizeof(out->url), "%s", DEFAULT_JELLYFIN);
+        }
+        l = sizeof(out->user);    nvs_get_str(h, "user", out->user, &l);
+        l = sizeof(out->token);   nvs_get_str(h, "token", out->token, &l);
+        l = sizeof(out->user_id); nvs_get_str(h, "uid", out->user_id, &l);
+        nvs_close(h);
+    }
+}
+
+esp_err_t wifi_manager_set_jellyfin_cfg(const jellyfin_cfg_t *cfg)
+{
+    if (!cfg) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS_JELLYFIN, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    nvs_set_str(h, "url", cfg->url);
+    nvs_set_str(h, "user", cfg->user);
+    nvs_set_str(h, "token", cfg->token);
+    nvs_set_str(h, "uid", cfg->user_id);
+    err = nvs_commit(h);
+    nvs_close(h);
+    return err;
 }

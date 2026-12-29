@@ -47,6 +47,16 @@ esp_err_t wifi_manager_disconnect(void);
 esp_err_t wifi_manager_set_synology_url(const char *url);
 esp_err_t wifi_manager_sync_synology_packs(void);
 
+typedef struct {
+    char url[128];
+    char user[48];
+    char token[96];
+    char user_id[48];
+} jellyfin_cfg_t;
+
+void wifi_manager_get_jellyfin_cfg(jellyfin_cfg_t *out);
+esp_err_t wifi_manager_set_jellyfin_cfg(const jellyfin_cfg_t *cfg);
+
 #ifdef __cplusplus
 }
 #endif
