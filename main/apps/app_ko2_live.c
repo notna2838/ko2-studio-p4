@@ -559,6 +559,24 @@ static void on_send_active_song_ko2(lv_event_t *e)
     }
 }
 
+static void on_load_backup_setlist(lv_event_t *e)
+{
+    (void)e;
+    if (s_bak_total == 0 || !s_bak_cache) {
+        if (s_lbl_hw_status) lv_label_set_text(s_lbl_hw_status, "No .pak backup found on SD");
+        return;
+    }
+    size_t n = ko2_seq_load_pak_file(s_bak_cache[s_bak_idx].path);
+    s_setlist_page = 0;
+    s_prev_valid = false;
+    if (s_lbl_hw_status) {
+        char m[96];
+        snprintf(m, sizeof(m), "Loaded %u song(s) from %s into Setlist!", (unsigned)n, s_bak_cache[s_bak_idx].name);
+        lv_label_set_text(s_lbl_hw_status, m);
+    }
+    if (n > 0) switch_view(KO2_VIEW_PERFORM);
+}
+
 static void on_flash_backup_ko2(lv_event_t *e)
 {
     (void)e;
@@ -659,8 +677,10 @@ static void refresh_setlist_page(void)
     ko2_seq_get_snapshot(&st);
 
     if (s_lbl_setlist_hdr) {
-        char hb[40];
-        snprintf(hb, sizeof(hb), "SETLIST (%u SONGS)", (unsigned)cnt);
+        char plbl[32] = { 0 };
+        ko2_seq_get_active_pack_label(plbl, sizeof(plbl));
+        char hb[48];
+        snprintf(hb, sizeof(hb), "%.16s (%u)", plbl, (unsigned)cnt);
         lv_label_set_text(s_lbl_setlist_hdr, hb);
     }
     if (s_lbl_setlist_pg) {
@@ -929,7 +949,7 @@ static void build_perform_pane(lv_obj_t *pane)
     lv_obj_set_pos(b_next, 152, 262);
 
     /* SD Rescan / NAS Sync */
-    lv_obj_t *b_rs = make_btn(left, "RESCAN", 100, 30, UI_COL_SURFACE_ALT, UI_ACCENT_SETUP, UI_ACCENT_SETUP,
+    lv_obj_t *b_rs = make_btn(left, "ALL PACKS", 100, 30, UI_COL_SURFACE_ALT, UI_ACCENT_SETUP, UI_ACCENT_SETUP,
                               &lv_font_montserrat_12, on_rescan_click, LV_EVENT_CLICKED, NULL);
     lv_obj_set_pos(b_rs, 0, 298);
     lv_obj_t *b_ns = make_btn(left, "SYNC NAS", 100, 30, UI_COL_SURFACE_ALT, UI_ACCENT_FUZZY, UI_ACCENT_FUZZY,
@@ -1271,15 +1291,18 @@ static void build_new_hw_pane(lv_obj_t *pane)
                              &lv_font_montserrat_12, on_bak_cycle, LV_EVENT_CLICKED, (void *)(intptr_t)1);
     lv_obj_set_pos(bnx, 436, 272);
 
-    lv_obj_t *bfl = make_btn(left, LV_SYMBOL_UPLOAD " FLASH .PAK -> KO2", 180, 38, UI_ACCENT_VJ, UI_ACCENT_VJ, UI_COL_TEXT,
+    lv_obj_t *bfl = make_btn(left, LV_SYMBOL_UPLOAD " FLASH -> KO2", 124, 38, UI_ACCENT_VJ, UI_ACCENT_VJ, UI_COL_TEXT,
                              &lv_font_montserrat_12, on_flash_backup_ko2, LV_EVENT_CLICKED, NULL);
     lv_obj_set_pos(bfl, 0, 310);
-    lv_obj_t *bbk = make_btn(left, LV_SYMBOL_DOWNLOAD " BACKUP KO2 -> SD", 186, 38, UI_COL_SURFACE_ALT, UI_ACCENT_SETUP, UI_ACCENT_SETUP,
+    lv_obj_t *bld = make_btn(left, "LOAD SET", 94, 38, UI_COL_SURFACE_ALT, UI_ACCENT_FUZZY, UI_ACCENT_FUZZY,
+                             &lv_font_montserrat_12, on_load_backup_setlist, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_pos(bld, 128, 310);
+    lv_obj_t *bbk = make_btn(left, LV_SYMBOL_DOWNLOAD " BACKUP SD", 142, 38, UI_COL_SURFACE_ALT, UI_ACCENT_SETUP, UI_ACCENT_SETUP,
                              &lv_font_montserrat_12, on_backup_from_ko2, LV_EVENT_CLICKED, NULL);
-    lv_obj_set_pos(bbk, 188, 310);
-    lv_obj_t *bcn = make_btn(left, "CANCEL", 90, 38, 0x3A1818, 0xD32F2F, 0xFF8A80,
+    lv_obj_set_pos(bbk, 226, 310);
+    lv_obj_t *bcn = make_btn(left, "STOP", 98, 38, 0x3A1818, 0xD32F2F, 0xFF8A80,
                              &lv_font_montserrat_12, on_cancel_xfer, LV_EVENT_CLICKED, NULL);
-    lv_obj_set_pos(bcn, 382, 310);
+    lv_obj_set_pos(bcn, 374, 310);
 
     s_bar_xfer = lv_bar_create(left);
     lv_obj_set_pos(s_bar_xfer, 0, 360);

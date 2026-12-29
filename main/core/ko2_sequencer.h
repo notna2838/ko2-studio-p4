@@ -67,6 +67,14 @@ typedef struct {
 
 void ko2_seq_init(void);
 void ko2_seq_rescan_setlist(void);
+/**
+ * Load ONLY the projects (P01..P09) from a specific .pak/.ppak file into the active Setlist
+ * so song selection matches 1-to-1 with what is flashed on the EP-133 hardware!
+ */
+size_t ko2_seq_load_pak_file(const char *pak_path);
+void ko2_seq_set_active_song_slot(uint8_t project_slot);
+void ko2_seq_get_active_pack_label(char *out, size_t out_len);
+bool ko2_seq_is_playing(void);
 
 size_t ko2_seq_get_song_count(void);
 const ko2_song_t *ko2_seq_get_song(size_t idx);

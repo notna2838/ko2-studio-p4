@@ -11,13 +11,14 @@ idf_component_register(
         "core/pak_parser.c"
         "core/ko2_sequencer.c"
         "core/ko2_transfer.c"
+        "core/fuzzy_engine.c"
         "apps/app_ko2_live.c"
         "apps/app_vj_clips.c"
         "apps/app_file_explorer.c"
         "apps/app_board_setup.c"
         "apps/app_fuzzy_techno.c"
         "apps/app_photo_frame.c"
-        "apps/app_wave_sim.c"
+        "apps/app_ai_art.c"
         "apps/app_jellyfin.c"
     INCLUDE_DIRS "." "apps" "core"
     REQUIRES
@@ -39,6 +40,7 @@ idf_component_register(
         esp_event
         esp_http_server
         esp_http_client
+        mbedtls
 )
 
 idf_component_get_property(LVGL_LIB lvgl__lvgl COMPONENT_LIB)

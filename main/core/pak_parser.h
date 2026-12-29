@@ -14,7 +14,7 @@ extern "C" {
 #define KO2_MAX_PATTERNS    16  /* 1-based patterns 1..15 */
 #define KO2_MAX_EVENTS      256 /* EP-133 pattern max 255 events */
 #define KO2_MAX_SECTIONS    8
-#define KO2_MAX_SONGS       64
+#define KO2_MAX_SONGS       96
 
 typedef struct {
     uint16_t tick;      /* 0 .. bars*384 - 1 (96 PPQN) */

@@ -1,4 +1,5 @@
 #include "ko2_sequencer.h"
+#include "fuzzy_engine.h"
 #include "sd_storage.h"
 #include "usb_midi_host.h"
 
@@ -38,6 +39,7 @@ static uint8_t s_song_order_pos = 0;
 static int64_t s_last_tap_us = 0;
 static pending_note_off_t s_offs[MAX_PENDING_OFF];
 static bool s_initialized = false;
+static char s_active_pack_label[40] = "ALL SD";
 
 static uint32_t now_ms(void)
 {
@@ -363,6 +365,7 @@ void ko2_seq_rescan_setlist(void)
         s_st.is_playing = false;
         esp_timer_stop(s_tick_timer);
     }
+    snprintf(s_active_pack_label, sizeof(s_active_pack_label), "ALL SD");
     ko2_setlist_load_all(&s_setlist);
     s_st.active_song_idx = (s_setlist.count > 0) ? 0 : -1;
     s_has_orig_a = false;
@@ -387,6 +390,68 @@ void ko2_seq_rescan_setlist(void)
     xSemaphoreGive(s_mux);
     ESP_LOGI(TAG, "Setlist loaded: %u song(s)", (unsigned)s_setlist.count);
 }
+
+size_t ko2_seq_load_pak_file(const char *pak_path)
+{
+    if (!pak_path || !pak_path[0]) return 0;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    if (s_st.is_playing) {
+        s_st.is_playing = false;
+        esp_timer_stop(s_tick_timer);
+    }
+    ko2_setlist_free(&s_setlist);
+    const char *fname = strrchr(pak_path, '/');
+    fname = fname ? (fname + 1) : pak_path;
+    ko2_parse_pak_file(pak_path, fname, &s_setlist);
+
+    snprintf(s_active_pack_label, sizeof(s_active_pack_label), "%.34s", fname);
+    char *dot = strrchr(s_active_pack_label, '.');
+    if (dot) *dot = '\0';
+
+    s_st.active_song_idx = (s_setlist.count > 0) ? 0 : -1;
+    s_has_orig_a = false;
+    if (s_st.active_song_idx >= 0) {
+        ko2_song_t *song = s_setlist.songs[0];
+        s_st.bpm = song->bpm;
+        s_st.fx_x = song->fx_x;
+        s_st.fx_y = song->fx_y;
+        uint8_t first = (song->section_count > 0) ? song->sections[0].index : 1;
+        s_st.active_section = first;
+        for (int g = 0; g < KO2_GROUPS; g++) {
+            s_st.lane_section[g] = first;
+            s_st.queued_lane[g] = 0;
+        }
+        s_st.queued_section = 0;
+        s_st.active_morph = KO2_MORPH_ORIGINAL;
+        if (s_orig_group_a) {
+            memcpy(s_orig_group_a, song->patterns[0], KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
+            s_has_orig_a = true;
+        }
+    }
+    size_t loaded = s_setlist.count;
+    xSemaphoreGive(s_mux);
+    ESP_LOGI(TAG, "Loaded active hardware pack %s (%u songs)", fname, (unsigned)loaded);
+    return loaded;
+}
+
+void ko2_seq_set_active_song_slot(uint8_t project_slot)
+{
+    if (project_slot < 1 || project_slot > 9) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    ko2_song_t *song = active_song_locked();
+    if (song) song->project_num = project_slot;
+    xSemaphoreGive(s_mux);
+}
+
+void ko2_seq_get_active_pack_label(char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    snprintf(out, out_len, "%s", s_active_pack_label);
+    xSemaphoreGive(s_mux);
+}
+
+bool ko2_seq_is_playing(void) { return s_st.is_playing; }
 
 size_t ko2_seq_get_song_count(void) { return s_setlist.count; }
 const ko2_song_t *ko2_seq_get_song(size_t idx) { return (idx < s_setlist.count) ? s_setlist.songs[idx] : NULL; }
@@ -434,6 +499,7 @@ void ko2_seq_select_song(int idx)
 
 void ko2_seq_start(void)
 {
+    if (fuzzy_engine_is_playing()) fuzzy_engine_stop();
     xSemaphoreTake(s_mux, portMAX_DELAY);
     if (!s_st.is_playing && active_song_locked() != NULL) {
         s_st.is_playing = true;

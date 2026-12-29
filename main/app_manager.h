@@ -16,7 +16,7 @@ typedef enum {
     APP_ID_BOARD_SETUP,
     APP_ID_FUZZY_TECHNO,
     APP_ID_PHOTO_FRAME,
-    APP_ID_WAVE_SIM,
+    APP_ID_AI_ART,
     APP_ID_JELLYFIN,
 } app_id_t;
 

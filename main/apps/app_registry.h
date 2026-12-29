@@ -12,7 +12,7 @@ const app_desc_t *app_file_explorer_desc(void);
 const app_desc_t *app_board_setup_desc(void);
 const app_desc_t *app_fuzzy_techno_desc(void);
 const app_desc_t *app_photo_frame_desc(void);
-const app_desc_t *app_wave_sim_desc(void);
+const app_desc_t *app_ai_art_desc(void);
 const app_desc_t *app_jellyfin_desc(void);
 
 #ifdef __cplusplus

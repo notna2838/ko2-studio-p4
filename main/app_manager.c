@@ -477,7 +477,7 @@ void app_manager_init(void)
     s_apps[3] = app_board_setup_desc();
     s_apps[4] = app_fuzzy_techno_desc();
     s_apps[5] = app_photo_frame_desc();
-    s_apps[6] = app_wave_sim_desc();
+    s_apps[6] = app_ai_art_desc();
     s_apps[7] = app_jellyfin_desc();
 
     lv_obj_t *scr = lv_screen_active();

@@ -780,6 +780,13 @@ static void flash_task(void *arg)
     usb_midi_ep133_reload_project(first_proj, true);
     vTaskDelay(pdMS_TO_TICKS(1500));
 
+    /* Auto-load the flashed .pak as active Setlist (for multi-project backups) so P01..P09 match hardware 1:1! */
+    if (proj_cnt > 1) {
+        ko2_seq_load_pak_file(job->pak_path);
+    } else if (job->target_slot >= 1 && job->target_slot <= 9) {
+        ko2_seq_set_active_song_slot(job->target_slot);
+    }
+
     char okmsg[96];
     snprintf(okmsg, sizeof(okmsg), "Flashed %u proj(s) & %u WAV(s) -> Active P0%u!",
              (unsigned)proj_done, (unsigned)snd_done, (unsigned)first_proj);

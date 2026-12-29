@@ -171,6 +171,8 @@ static const char *WEB_STUDIO_HTML =
     "<button onclick='mk()'>+ FOLDER</button>"
     "<button class='sec' onclick='syncNas()'>SYNC SYNOLOGY</button>"
     "<button class='warn' onclick='fmt()'>FORMAT FAT32</button>"
+    "<input id='gkey' type='password' placeholder='Optional Gemini API Key'>"
+    "<button class='sec' onclick='saveKey()'>SAVE AI KEY</button>"
     "</div><div id='st'>Ready.</div></div>"
     "<div class='card'><div class='row' style='justify-content:space-between'>"
     "<strong id='curpath'>/</strong><button onclick='upDir()'>.. UP</button></div>"
@@ -206,6 +208,7 @@ static const char *WEB_STUDIO_HTML =
     "async function del(p){ await fetch('/api/file?path='+p,{method:'DELETE'}); go(cur); }"
     "async function syncNas(){ document.getElementById('st').textContent='Syncing Synology...'; const r=await fetch('/api/sync-synology',{method:'POST'}); document.getElementById('st').textContent=await r.text(); }"
     "async function fmt(){ if(!confirm('Format SD card to FAT32 and recreate folders?')) return; const r=await fetch('/api/format-sd',{method:'POST'}); document.getElementById('st').textContent=await r.text(); go('/'); }"
+    "async function saveKey(){ const k=document.getElementById('gkey').value.trim(); const r=await fetch('/api/ai-key',{method:'POST',body:k}); document.getElementById('st').textContent=await r.text(); document.getElementById('gkey').value=''; }"
     "go('/');"
     "</script></body></html>";
 
@@ -369,6 +372,25 @@ static esp_err_t http_sync_synology_post(httpd_req_t *req)
     esp_err_t err = wifi_manager_sync_synology_packs();
     httpd_resp_sendstr(req, err == ESP_OK ? "Synology pack sync started..." : "Sync busy or Wi-Fi/SD unavailable");
     return ESP_OK;
+}
+
+static esp_err_t http_ai_key_post(httpd_req_t *req)
+{
+    char key[112] = { 0 };
+    if (req->content_len > 0 && req->content_len < sizeof(key)) {
+        int r = httpd_req_recv(req, key, req->content_len);
+        if (r > 0) key[r] = '\0';
+    }
+    nvs_handle_t h;
+    if (nvs_open("ko2_ai", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_str(h, "gemini_key", key);
+        nvs_commit(h);
+        nvs_close(h);
+        httpd_resp_sendstr(req, key[0] ? "Gemini API key saved to NVS!" : "Gemini API key cleared (using free Pollinations).");
+        return ESP_OK;
+    }
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS write failed");
+    return ESP_FAIL;
 }
 
 /* -------------------- Embedded WebDAV Server (/dav -> Windows Explorer Z:\) -------------------- */
@@ -753,6 +775,7 @@ static void start_http_server(void)
     static const httpd_uri_t u_del       = { .uri = "/api/file",          .method = HTTP_DELETE,    .handler = http_file_delete };
     static const httpd_uri_t u_sync      = { .uri = "/api/sync-synology", .method = HTTP_POST,      .handler = http_sync_synology_post };
     static const httpd_uri_t u_fmt       = { .uri = "/api/format-sd",     .method = HTTP_POST,      .handler = http_format_sd_post };
+    static const httpd_uri_t u_aikey     = { .uri = "/api/ai-key",        .method = HTTP_POST,      .handler = http_ai_key_post };
 
     /* WebDAV endpoints for native Windows File Explorer drive mapping (http://<IP>/dav) */
     static const httpd_uri_t u_dav_opt   = { .uri = "/dav*", .method = HTTP_OPTIONS,   .handler = dav_options_handler };
@@ -775,6 +798,7 @@ static void start_http_server(void)
     httpd_register_uri_handler(s_httpd, &u_del);
     httpd_register_uri_handler(s_httpd, &u_sync);
     httpd_register_uri_handler(s_httpd, &u_fmt);
+    httpd_register_uri_handler(s_httpd, &u_aikey);
 
     httpd_register_uri_handler(s_httpd, &u_dav_opt);
     httpd_register_uri_handler(s_httpd, &u_dav_pf);

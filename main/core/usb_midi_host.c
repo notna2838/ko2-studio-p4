@@ -65,6 +65,7 @@ static rx_cb_slot_t s_rx_cbs[MAX_RX_CALLBACKS];
 static SemaphoreHandle_t s_sysex_sess_mux = NULL;
 static SemaphoreHandle_t s_sysex_resp_sem = NULL;
 static volatile bool s_sysex_busy = false;
+static volatile uint8_t s_pending_proj_switch = 0;
 static volatile bool s_sysex_waiting = false;
 static volatile uint16_t s_sysex_wait_req_id = 0;
 static volatile int s_sysex_resp_status = -1;
@@ -1097,14 +1098,24 @@ esp_err_t usb_midi_ep133_reload_project(uint8_t project_num, bool cycle)
 static void ep133_switch_task(void *arg)
 {
     uint8_t project_num = (uint8_t)(uintptr_t)arg;
-    uint16_t target_node = (uint16_t)(EP133_NODE_FIRST_PROJECT + (uint16_t)(project_num - 1U) * EP133_NODES_PER_PROJECT);
 
-    ESP_LOGI(TAG, "EP-133 bidirectional SysEx switch -> Project P0%u (node %u)", project_num, target_node);
-    esp_err_t err = usb_midi_ep133_reload_project(project_num, false);
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "EP-133 ACKed switch to Project P0%u!", project_num);
-    } else {
-        ESP_LOGW(TAG, "EP-133 SysEx switch to P0%u failed: %s", project_num, esp_err_to_name(err));
+    while (project_num >= 1 && project_num <= 9) {
+        s_pending_proj_switch = 0;
+        uint16_t target_node = (uint16_t)(EP133_NODE_FIRST_PROJECT + (uint16_t)(project_num - 1U) * EP133_NODES_PER_PROJECT);
+        ESP_LOGI(TAG, "EP-133 bidirectional SysEx switch -> Project P0%u (node %u)", project_num, target_node);
+        esp_err_t err = usb_midi_ep133_reload_project(project_num, false);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "EP-133 ACKed switch to Project P0%u!", project_num);
+        } else {
+            ESP_LOGW(TAG, "EP-133 SysEx switch to P0%u failed: %s", project_num, esp_err_to_name(err));
+        }
+        /* If user tapped another song while switching, immediately honor the latest selection! */
+        uint8_t next = s_pending_proj_switch;
+        if (next >= 1 && next <= 9 && next != project_num) {
+            project_num = next;
+        } else {
+            break;
+        }
     }
 
     usb_midi_ep133_release_session();
@@ -1115,7 +1126,11 @@ esp_err_t usb_midi_ep133_open_project(uint8_t project_num)
 {
     if (project_num < 1 || project_num > 9) return ESP_ERR_INVALID_ARG;
     if (!usb_midi_is_connected()) return ESP_ERR_INVALID_STATE;
-    if (!usb_midi_ep133_acquire_session()) return ESP_ERR_INVALID_STATE;
+    if (!usb_midi_ep133_acquire_session()) {
+        /* Queue latest requested project so rapid song taps never get dropped */
+        s_pending_proj_switch = project_num;
+        return ESP_OK;
+    }
 
     BaseType_t ok = xTaskCreate(ep133_switch_task, "ko2_sysex", 4096,
                                 (void *)(uintptr_t)project_num, 4, NULL);
