@@ -1,0 +1,11 @@
+build/
+managed_components/
+components/gen_bmgr_codes/
+dependencies.lock
+sdkconfig
+sdkconfig.old
+*.bin
+*.elf
+*.map
+.vscode/
+.DS_Store
