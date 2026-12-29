@@ -562,7 +562,8 @@ void ko2_seq_start(void)
         s_st.cur_beat = 1;
         s_st.cur_step16 = 1;
         s_st.phrase_progress = 0.0f;
-        usb_midi_send_start();
+        /* Stop EP-133 internal sequencer so it acts as a pure sound module without double-triggering */
+        usb_midi_send_stop();
         restart_timer_locked();
     }
     xSemaphoreGive(s_mux);

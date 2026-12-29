@@ -33,9 +33,14 @@ typedef struct {
     bool build_active;
     bool hold_roll;
     bool hold_kick_drop;
+    bool auto_evolve;
+    bool send_fx_cc;
     uint8_t cur_bar;    /* 1..4 */
     uint8_t cur_beat;   /* 1..4 */
     uint8_t cur_step16; /* 1..16 */
+    uint8_t last_note;
+    uint8_t last_vel;
+    uint32_t tx_notes;
     uint32_t grp_flash_ms[KO2_GROUPS];
     uint32_t seed;
 } fuzzy_snapshot_t;
@@ -54,6 +59,10 @@ void fuzzy_engine_set_density(float density);
 void fuzzy_engine_set_acid(float acid);
 void fuzzy_engine_set_swing(uint8_t swing);
 void fuzzy_engine_toggle_mute(uint8_t grp);
+void fuzzy_engine_trigger_group(uint8_t grp);
+void fuzzy_engine_release_group(uint8_t grp);
+void fuzzy_engine_toggle_evolve(void);
+void fuzzy_engine_toggle_fx_cc(void);
 void fuzzy_engine_trigger_build(void);
 void fuzzy_engine_set_roll(bool active);
 void fuzzy_engine_set_kick_drop(bool active);

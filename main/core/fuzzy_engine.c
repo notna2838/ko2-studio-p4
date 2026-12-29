@@ -33,6 +33,8 @@ static esp_timer_handle_t s_timer = NULL;
 static fuzzy_snapshot_t s_st;
 static uint32_t s_tick = 0;
 static uint32_t s_build_ticks_left = 0;
+static uint8_t s_trig_rr[KO2_GROUPS] = { 0 };
+static uint8_t s_trig_last_note[KO2_GROUPS] = { 0 };
 static int64_t s_last_tap_us = 0;
 static f_note_off_t s_offs[F_MAX_OFFS];
 static ko2_pattern_t *s_cap_pats = NULL; /* 4 groups captured over 4 bars in PSRAM */
@@ -107,6 +109,9 @@ static void fire_fuzzy_hit_locked(uint8_t g, uint8_t pad, uint8_t vel, uint16_t 
     usb_midi_send_note_on(0, note, vel);
     sched_off_locked(note, now_us + 70000LL);
     s_st.grp_flash_ms[g] = now_ms();
+    s_st.last_note = note;
+    s_st.last_vel = vel;
+    s_st.tx_notes++;
     record_cap_locked(g, tick4bar, pad, vel);
 
     usb_midi_event_t evt = {
@@ -162,89 +167,109 @@ static void fuzzy_eval_step_locked(uint8_t bar0, uint8_t step16, uint16_t tick4b
         if (sty == FUZZY_STYLE_DETROIT) {
             if (step16 == 0 || step16 == 6 || step16 == 10) p_kick = 0.96f;
             else if (step16 == 13 && (bar0 & 1)) p_kick = 0.65f * e + 0.3f * c;
-            else p_kick = 0.14f * c_high * d;
+            else p_kick = 0.18f * c_high * d;
+        } else if (sty == FUZZY_STYLE_SCHRANZ) {
+            if ((step16 % 4) == 0) p_kick = 0.99f;
+            else if ((step16 % 4) == 3) p_kick = 0.62f * e + 0.34f * d;
+            else if (step16 == 14) p_kick = 0.55f * c;
+        } else if (sty == FUZZY_STYLE_DUB) {
+            if (step16 == 0 || step16 == 8) p_kick = 0.95f;
+            else if (step16 == 10 && e > 0.5f) p_kick = 0.55f * e;
+            else if ((step16 % 4) == 0 && e > 0.72f) p_kick = 0.70f;
+        } else if (sty == FUZZY_STYLE_MINIMAL) {
+            if (step16 == 0 || step16 == 4 || step16 == 8 || step16 == 12) p_kick = 0.55f + 0.42f * e;
+            else if (step16 == 14 && (bar0 & 1)) p_kick = 0.40f * c;
         } else {
-            /* 4x4 Berlin / Acid / Dub / Schranz / Minimal */
-            if ((step16 % 4) == 0) p_kick = (sty == FUZZY_STYLE_MINIMAL) ? (0.65f + 0.35f * e) : 0.98f;
-            else if (sty == FUZZY_STYLE_SCHRANZ && (step16 % 4) == 3) p_kick = 0.45f * e + 0.35f * d;
-            else if (step16 == 14 && (bar0 == 3)) p_kick = 0.55f * c + 0.35f * e_high;
-            else p_kick = 0.12f * c_high * d;
+            /* 4x4 Berlin / Acid303 */
+            if ((step16 % 4) == 0) p_kick = 0.98f;
+            else if (step16 == 14 && (bar0 == 3)) p_kick = 0.60f * c + 0.35f * e_high;
+            else p_kick = 0.16f * c_high * d;
         }
         if (rnd_k < p_kick) {
-            uint8_t kpad = (rnd_k < 0.18f * c) ? 11 : 10;
-            uint8_t kvel = (uint8_t)(106 + (int)(e * 20.0f) - ((step16 % 4) ? 14 : 0));
+            uint8_t kpad = (rnd_k < 0.25f * c) ? 11 : 10;
+            uint8_t kvel = (uint8_t)(106 + (int)(e * 20.0f) - ((step16 % 4) ? 12 : 0));
             fire_fuzzy_hit_locked(0, kpad, kvel, tick4bar, now_us);
         }
     }
 
-    /* Clap / Snare + Build Risers */
+    /* Clap / Snare + Build Risers + Bar-4 Fills */
     float p_clap = 0.0f;
     if (s_st.build_active) {
         if (b_prog > 0.65f) p_clap = 0.98f;
         else if (b_prog > 0.35f && (step16 % 2) == 0) p_clap = 0.95f;
         else if ((step16 % 4) == 0) p_clap = 0.90f;
     } else if (step16 == 4 || step16 == 12) {
-        p_clap = (sty == FUZZY_STYLE_DUB) ? (step16 == 12 ? 0.78f : 0.25f * e) : (0.55f + 0.45f * e);
-    } else if (is_fill_bar && (step16 >= 13)) {
-        p_clap = 0.35f + 0.55f * c;
+        p_clap = (sty == FUZZY_STYLE_DUB) ? (step16 == 12 ? 0.85f : 0.20f * e) : (0.58f + 0.42f * e);
+    } else if (is_fill_bar && (step16 >= 12)) {
+        p_clap = 0.45f + 0.50f * c;
     } else if (sty == FUZZY_STYLE_SCHRANZ && (step16 % 4) == 2) {
-        p_clap = 0.65f * d;
+        p_clap = 0.72f * d;
     } else {
-        p_clap = 0.12f * c_high * d;
+        p_clap = 0.16f * c_high * d;
     }
     if (rnd_s < p_clap) {
-        uint8_t spad = (is_fill_bar || (step16 % 4) != 0) ? 8 : 7;
-        uint8_t svel = (uint8_t)(92 + (int)(e * 30.0f));
+        uint8_t spad = (is_fill_bar || (step16 % 4) != 0) ? ((rnd_s < 0.35f * c) ? 9 : 8) : 7;
+        uint8_t svel = (uint8_t)(94 + (int)(e * 30.0f));
         fire_fuzzy_hit_locked(0, spad, svel, tick4bar, now_us);
     }
 
-    /* Hi-Hats & Perc */
+    /* Hi-Hats & Perc (chaos unlocks top-row perc pads 1..3 too!) */
     float p_hat = 0.0f;
-    if ((step16 % 4) == 2) p_hat = 0.40f + 0.58f * fmaxf(e, d); /* Offbeat open hat */
-    else if ((step16 % 2) == 0) p_hat = 0.22f + 0.68f * d;
-    else p_hat = 0.10f + 0.65f * d * (0.4f + 0.6f * e) + 0.20f * c;
+    if ((step16 % 4) == 2) p_hat = 0.42f + 0.56f * fmaxf(e, d);
+    else if ((step16 % 2) == 0) p_hat = 0.22f + 0.70f * d;
+    else p_hat = 0.12f + 0.66f * d * (0.4f + 0.6f * e) + 0.24f * c;
     if (rnd_h < p_hat) {
-        uint8_t hpad = ((step16 % 4) == 2 && e > 0.45f) ? 4 : ((step16 & 1) ? 5 : 6);
-        uint8_t hvel = (uint8_t)(64 + (int)(e * 38.0f) + (((step16 % 4) == 2) ? 16 : 0));
+        uint8_t hpad;
+        if (c > 0.55f && rnd_h < 0.22f * c) hpad = (uint8_t)(1 + ((step16 + bar0) % 3)); /* p01..p03 perc/tom/crash */
+        else hpad = ((step16 % 4) == 2 && e > 0.45f) ? 4 : ((step16 & 1) ? 5 : 6);
+        uint8_t hvel = (uint8_t)(66 + (int)(e * 38.0f) + (((step16 % 4) == 2) ? 16 : 0));
         fire_fuzzy_hit_locked(0, hpad, hvel, tick4bar, now_us);
     }
 
     /* ===== GROUP B: BASS (Drives GTA6 Supercars when Car Note = 48!) ===== */
     if (!s_st.hold_kick_drop) {
         float p_bass = 0.0f;
-        if (step16 == 0 || step16 == 6 || step16 == 10) p_bass = 0.38f + 0.55f * e;
-        else if ((step16 % 4) == 2) p_bass = 0.32f + 0.50f * d;
-        else if (sty == FUZZY_STYLE_ACID303 || sty == FUZZY_STYLE_BERLIN) p_bass = 0.18f + 0.48f * d * e;
-        else p_bass = 0.12f * c;
+        if (step16 == 0 || step16 == 6 || step16 == 10) p_bass = 0.42f + 0.55f * e;
+        else if ((step16 % 4) == 2) p_bass = 0.35f + 0.52f * d;
+        else if (sty == FUZZY_STYLE_ACID303 || sty == FUZZY_STYLE_BERLIN) p_bass = 0.22f + 0.52f * d * e;
+        else p_bass = 0.16f * c;
         if (rnd_b < p_bass) {
-            static const uint8_t BASS_PADS[6] = { 10, 10, 11, 12, 7, 9 };
-            uint8_t bpad = BASS_PADS[(uint32_t)(rnd_b * 100.0f + step16 + (int)(c * 5.0f)) % 6];
-            uint8_t bvel = (uint8_t)(88 + (int)(e * 34.0f));
+            static const uint8_t BASS_PADS[8] = { 10, 10, 11, 12, 7, 8, 9, 4 };
+            uint8_t bpad = BASS_PADS[(uint32_t)(rnd_b * 100.0f + step16 + (int)(c * 7.0f)) % 8];
+            uint8_t bvel = (uint8_t)(90 + (int)(e * 34.0f));
             fire_fuzzy_hit_locked(1, bpad, bvel, tick4bar, now_us);
         }
     }
 
     /* ===== GROUP C: ACID / SYNTH STABS ===== */
-    float p_acid = ac * (0.28f + 0.52f * e + 0.25f * c);
-    if (sty == FUZZY_STYLE_ACID303) p_acid = fminf(0.92f, p_acid * 1.45f);
-    if (sty == FUZZY_STYLE_DUB && (step16 != 3 && step16 != 11)) p_acid *= 0.35f;
+    float p_acid = ac * (0.30f + 0.54f * e + 0.28f * c);
+    if (sty == FUZZY_STYLE_ACID303) p_acid = fminf(0.95f, p_acid * 1.50f);
+    if (sty == FUZZY_STYLE_DUB && (step16 != 3 && step16 != 11)) p_acid *= 0.30f;
     if (rnd_a < p_acid) {
-        uint8_t apad = (uint8_t)(7 + ((step16 + bar0 + (uint32_t)(rnd_a * 23.0f)) % 6)); /* p07..p12 */
-        uint8_t avel = (uint8_t)(80 + (int)(ac * 40.0f));
+        uint8_t apad = (uint8_t)(4 + ((step16 + bar0 + (uint32_t)(rnd_a * 29.0f)) % 9)); /* p04..p12 */
+        uint8_t avel = (uint8_t)(84 + (int)(ac * 40.0f));
         fire_fuzzy_hit_locked(2, apad, avel, tick4bar, now_us);
     }
 
     /* ===== GROUP D: ATMOS / FX TEXTURE ===== */
-    if ((bar0 == 0 && step16 == 0) || (s_st.build_active && step16 == 0) || (rnd_d < 0.08f * c_high + 0.05f * e_high)) {
-        uint8_t dpad = (uint8_t)(10 + ((bar0 + step16) % 3));
-        fire_fuzzy_hit_locked(3, dpad, (uint8_t)(78 + (int)(e * 35.0f)), tick4bar, now_us);
+    if ((bar0 == 0 && step16 == 0) || (s_st.build_active && step16 == 0) || (rnd_d < 0.12f * c_high + 0.08f * e_high)) {
+        uint8_t dpad = (uint8_t)(7 + ((bar0 * 3 + step16) % 6));
+        fire_fuzzy_hit_locked(3, dpad, (uint8_t)(82 + (int)(e * 35.0f)), tick4bar, now_us);
     }
 
-    /* Subtle live FX sweep during 4-bar build */
+    /* Live FX modulation on EP-133 Master FX (CC12/CC13) during build or high acid */
     if (s_st.build_active) {
         uint8_t cc_val = (uint8_t)(40 + (int)(b_prog * 85.0f));
         usb_midi_send_cc(0, 12, cc_val);
         usb_midi_send_cc(0, 13, (uint8_t)(30 + (int)(b_prog * 90.0f)));
+    } else if (s_st.send_fx_cc && (step16 % 4) == 0 && (sty == FUZZY_STYLE_ACID303 || sty == FUZZY_STYLE_DUB)) {
+        float lfo = 0.5f + 0.5f * sinf((float)(bar0 * 16 + step16) * 0.1963f);
+        uint8_t cx = (uint8_t)(24 + (int)(ac * 72.0f * lfo + e * 24.0f));
+        uint8_t cy = (uint8_t)(20 + (int)(c * 88.0f * (1.0f - lfo * 0.4f)));
+        if (cx > 127) cx = 127;
+        if (cy > 127) cy = 127;
+        usb_midi_send_cc(0, 12, cx);
+        usb_midi_send_cc(0, 13, cy);
     }
 }
 
@@ -297,6 +322,10 @@ static void fuzzy_tick_cb(void *arg)
     }
 
     s_tick = (s_tick + 1U) % cycle_ticks;
+    if (s_tick == 0 && s_st.auto_evolve) {
+        /* Evolve groove seed cleanly on every 4-bar phrase boundary so music keeps varying! */
+        s_st.seed = (s_st.seed * 1664525U) + 1013904223U;
+    }
     xSemaphoreGive(s_mux);
 }
 
@@ -310,10 +339,12 @@ void fuzzy_engine_init(void)
     s_st.style = FUZZY_STYLE_BERLIN;
     s_st.bpm = 136.0f;
     s_st.energy = 0.68f;
-    s_st.chaos = 0.30f;
-    s_st.density = 0.62f;
-    s_st.acid = 0.48f;
+    s_st.chaos = 0.35f;
+    s_st.density = 0.64f;
+    s_st.acid = 0.52f;
     s_st.swing = 2;
+    s_st.auto_evolve = true;
+    s_st.send_fx_cc = true;
     s_st.cur_bar = 1;
     s_st.cur_beat = 1;
     s_st.cur_step16 = 1;
@@ -339,7 +370,9 @@ void fuzzy_engine_start(void)
         s_st.is_playing = true;
         s_tick = 0;
         if (s_cap_pats) memset(s_cap_pats, 0, KO2_GROUPS * sizeof(ko2_pattern_t));
-        usb_midi_send_start();
+        /* IMPORTANT: Send STOP (0xFC), NOT START (0xFA), so EP-133 stops its own internal pattern
+         * and plays ONLY our live Fuzzy Techno generative MIDI notes! */
+        usb_midi_send_stop();
         restart_timer_locked();
     }
     xSemaphoreGive(s_mux);
@@ -402,10 +435,18 @@ void fuzzy_engine_set_xy(float energy, float chaos)
     if (chaos < 0.0f) chaos = 0.0f;
     if (chaos > 1.0f) chaos = 1.0f;
     fuzzy_engine_init();
+    bool send_cc = false;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_st.energy = energy;
     s_st.chaos = chaos;
+    send_cc = s_st.send_fx_cc;
     xSemaphoreGive(s_mux);
+
+    /* Immediately sweep EP-133 Master FX X/Y (CC12 & CC13) so dragging XY is audibly dramatic! */
+    if (send_cc) {
+        usb_midi_send_cc(0, 12, (uint8_t)roundf(energy * 127.0f));
+        usb_midi_send_cc(0, 13, (uint8_t)roundf(chaos * 127.0f));
+    }
 }
 
 void fuzzy_engine_set_density(float density)
@@ -443,6 +484,67 @@ void fuzzy_engine_toggle_mute(uint8_t grp)
     fuzzy_engine_init();
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_st.muted[grp] = !s_st.muted[grp];
+    xSemaphoreGive(s_mux);
+}
+
+void fuzzy_engine_trigger_group(uint8_t grp)
+{
+    if (grp >= KO2_GROUPS) return;
+    fuzzy_engine_init();
+    /* Cycle musical showcase pads for each group so tapping DRUMS/BASS/ACID/ATMOS ALWAYS plays live sound! */
+    static const uint8_t HIT_PADS[KO2_GROUPS][4] = {
+        { 10, 7, 4, 11 }, /* Group A: Kick, Clap, Open Hat, Sub Kick */
+        { 10, 11, 12, 7 },/* Group B: Bass notes */
+        { 10, 7, 8, 9 },  /* Group C: Synth / Acid stabs */
+        { 10, 11, 7, 8 }, /* Group D: Atmos / FX */
+    };
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    uint8_t pad = HIT_PADS[grp][s_trig_rr[grp]++ & 3U];
+    uint8_t note = ko2_pad_to_midi_note(grp, pad);
+    s_trig_last_note[grp] = note;
+    int64_t now_us = esp_timer_get_time();
+    usb_midi_send_note_on(0, note, 122);
+    if (s_st.is_playing) sched_off_locked(note, now_us + 90000LL);
+    s_st.grp_flash_ms[grp] = now_ms();
+    s_st.last_note = note;
+    s_st.last_vel = 122;
+    s_st.tx_notes++;
+    xSemaphoreGive(s_mux);
+
+    usb_midi_event_t evt = {
+        .type = MIDI_EVT_NOTE_ON,
+        .port_idx = 0,
+        .channel = 0,
+        .data1 = note,
+        .data2 = 122,
+        .timestamp_ms = now_ms(),
+    };
+    usb_midi_emit_internal_event(&evt);
+}
+
+void fuzzy_engine_release_group(uint8_t grp)
+{
+    if (grp >= KO2_GROUPS || !s_inited) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    uint8_t note = s_trig_last_note[grp];
+    s_trig_last_note[grp] = 0;
+    xSemaphoreGive(s_mux);
+    if (note > 0) usb_midi_send_note_off(0, note);
+}
+
+void fuzzy_engine_toggle_evolve(void)
+{
+    fuzzy_engine_init();
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_st.auto_evolve = !s_st.auto_evolve;
+    xSemaphoreGive(s_mux);
+}
+
+void fuzzy_engine_toggle_fx_cc(void)
+{
+    fuzzy_engine_init();
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_st.send_fx_cc = !s_st.send_fx_cc;
     xSemaphoreGive(s_mux);
 }
 

@@ -2,6 +2,7 @@
 #include "ui_theme.h"
 #include "core/fuzzy_engine.h"
 #include "core/sd_storage.h"
+#include "core/usb_midi_host.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -26,7 +27,10 @@ static lv_obj_t *s_lbl_bpm = NULL;
 static lv_obj_t *s_btn_swing = NULL;
 static lv_obj_t *s_step_leds[16];
 static lv_obj_t *s_btn_styles[FUZZY_STYLE_COUNT];
+static lv_obj_t *s_btn_trigs[KO2_GROUPS];
 static lv_obj_t *s_btn_mutes[KO2_GROUPS];
+static lv_obj_t *s_btn_evolve = NULL;
+static lv_obj_t *s_btn_fxcc = NULL;
 static lv_obj_t *s_xy_pad = NULL;
 static lv_obj_t *s_xy_dot = NULL;
 static lv_obj_t *s_lbl_xy = NULL;
@@ -102,7 +106,16 @@ static void on_swing(lv_event_t *e)
 }
 static void on_style(lv_event_t *e) { fuzzy_engine_set_style((fuzzy_style_t)(int)(intptr_t)lv_event_get_user_data(e)); }
 static void on_mute(lv_event_t *e) { fuzzy_engine_toggle_mute((uint8_t)(uintptr_t)lv_event_get_user_data(e)); }
-static void on_build(lv_event_t *e) { (void)e; fuzzy_engine_trigger_build(); }
+static void on_trig_grp(lv_event_t *e)
+{
+    lv_event_code_t c = lv_event_get_code(e);
+    uint8_t g = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
+    if (c == LV_EVENT_PRESSED) fuzzy_engine_trigger_group(g);
+    else if (c == LV_EVENT_RELEASED || c == LV_EVENT_PRESS_LOST) fuzzy_engine_release_group(g);
+}
+static void on_evolve(lv_event_t *e) { (void)e; fuzzy_engine_toggle_evolve(); }
+static void on_fxcc(lv_event_t *e)   { (void)e; fuzzy_engine_toggle_fx_cc(); }
+static void on_build(lv_event_t *e)  { (void)e; fuzzy_engine_trigger_build(); }
 static void on_mutate(lv_event_t *e)
 {
     (void)e;
@@ -222,10 +235,46 @@ static void sync_timer_cb(lv_timer_t *t)
         bool lit = (st.grp_flash_ms[g] > 0 && (now - st.grp_flash_ms[g]) < 120);
         if (f || st.muted[g] != s_prev.muted[g] || lit != s_grp_lit[g]) {
             s_grp_lit[g] = lit;
-            if (s_btn_mutes[g]) {
-                uint32_t col = st.muted[g] ? 0x3A1818 : (lit ? GRP_COLS[g] : UI_COL_SURFACE_ALT);
-                lv_obj_set_style_bg_color(s_btn_mutes[g], lv_color_hex(col), LV_PART_MAIN);
+            if (s_btn_trigs[g]) {
+                uint32_t tcol = lit ? GRP_COLS[g] : UI_COL_SURFACE_ALT;
+                lv_obj_set_style_bg_color(s_btn_trigs[g], lv_color_hex(tcol), LV_PART_MAIN);
+                lv_obj_set_style_text_color(lv_obj_get_child(s_btn_trigs[g], 0),
+                                            lv_color_hex(lit ? UI_COL_BG : UI_COL_TEXT), LV_PART_MAIN);
             }
+            if (s_btn_mutes[g]) {
+                lv_obj_set_style_bg_color(s_btn_mutes[g], lv_color_hex(st.muted[g] ? 0xC62828 : UI_COL_SURFACE_ALT), LV_PART_MAIN);
+                lv_label_set_text(lv_obj_get_child(s_btn_mutes[g], 0), st.muted[g] ? "MUTE" : "ON");
+            }
+        }
+    }
+    if (f || st.auto_evolve != s_prev.auto_evolve) {
+        if (s_btn_evolve) {
+            lv_obj_set_style_bg_color(s_btn_evolve, lv_color_hex(st.auto_evolve ? UI_ACCENT_SETUP : UI_COL_SURFACE_ALT), LV_PART_MAIN);
+            lv_obj_set_style_text_color(lv_obj_get_child(s_btn_evolve, 0), lv_color_hex(st.auto_evolve ? UI_COL_BG : UI_COL_TEXT), LV_PART_MAIN);
+            lv_label_set_text(lv_obj_get_child(s_btn_evolve, 0), st.auto_evolve ? "EVOLVE:ON" : "EVOLVE:OFF");
+        }
+    }
+    if (f || st.send_fx_cc != s_prev.send_fx_cc) {
+        if (s_btn_fxcc) {
+            lv_obj_set_style_bg_color(s_btn_fxcc, lv_color_hex(st.send_fx_cc ? UI_ACCENT_FUZZY : UI_COL_SURFACE_ALT), LV_PART_MAIN);
+            lv_obj_set_style_text_color(lv_obj_get_child(s_btn_fxcc, 0), lv_color_hex(st.send_fx_cc ? UI_COL_BG : UI_COL_TEXT), LV_PART_MAIN);
+            lv_label_set_text(lv_obj_get_child(s_btn_fxcc, 0), st.send_fx_cc ? "FX CC:ON" : "FX CC:OFF");
+        }
+    }
+    if (f || st.tx_notes != s_prev.tx_notes) {
+        if (s_lbl_status) {
+            bool midi_ok = usb_midi_is_connected();
+            char sb[96];
+            if (midi_ok) {
+                snprintf(sb, sizeof(sb), "EP-133 MIDI OK  |  TX: %u notes  |  Last: N%u v%u",
+                         (unsigned)st.tx_notes, (unsigned)st.last_note, (unsigned)st.last_vel);
+                lv_obj_set_style_text_color(s_lbl_status, lv_color_hex(UI_ACCENT_SETUP), LV_PART_MAIN);
+            } else {
+                snprintf(sb, sizeof(sb), "EP-133 NOT DETECTED ON USB-A!  (TX: %u internal)",
+                         (unsigned)st.tx_notes);
+                lv_obj_set_style_text_color(s_lbl_status, lv_color_hex(0xFF8A80), LV_PART_MAIN);
+            }
+            lv_label_set_text(s_lbl_status, sb);
         }
     }
     if (f || fabsf(st.energy - s_prev.energy) > 0.005f || fabsf(st.chaos - s_prev.chaos) > 0.005f) {
@@ -337,15 +386,19 @@ static void fuzzy_techno_open(lv_obj_t *parent)
     }
 
     lv_obj_t *lh2 = lv_label_create(left);
-    lv_label_set_text(lh2, "EP-133 GROUPS (TAP TO MUTE)");
+    lv_label_set_text(lh2, "TAP PAD = PLAY  |  MUTE");
     lv_obj_set_pos(lh2, 0, 192);
     lv_obj_set_style_text_color(lh2, lv_color_hex(UI_ACCENT_VJ), LV_PART_MAIN);
     lv_obj_set_style_text_font(lh2, &lv_font_montserrat_12, LV_PART_MAIN);
 
     for (int g = 0; g < KO2_GROUPS; g++) {
-        s_btn_mutes[g] = make_fbtn(left, GRP_NAMES[g], 214, 52, UI_COL_SURFACE_ALT, GRP_COLS[g], UI_COL_TEXT,
+        s_btn_trigs[g] = make_fbtn(left, GRP_NAMES[g], 150, 52, UI_COL_SURFACE_ALT, GRP_COLS[g], UI_COL_TEXT,
+                                   on_trig_grp, LV_EVENT_ALL, (void *)(uintptr_t)g);
+        lv_obj_set_pos(s_btn_trigs[g], 0, 214 + g * 58);
+
+        s_btn_mutes[g] = make_fbtn(left, "ON", 58, 52, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT,
                                    on_mute, LV_EVENT_CLICKED, (void *)(uintptr_t)g);
-        lv_obj_set_pos(s_btn_mutes[g], 0, 214 + g * 58);
+        lv_obj_set_pos(s_btn_mutes[g], 156, 214 + g * 58);
     }
 
     /* CENTER: LARGE ENERGY x CHAOS XY PERFORMANCE PAD */
@@ -356,16 +409,21 @@ static void fuzzy_techno_open(lv_obj_t *parent)
     lv_obj_set_size(center, 456, 464);
 
     s_lbl_xy = lv_label_create(center);
-    lv_label_set_text(s_lbl_xy, "ENERGY: 68%   |   CHAOS: 30%");
-    lv_obj_set_pos(s_lbl_xy, 0, 0);
+    lv_label_set_text(s_lbl_xy, "ENERGY: 68%   |   CHAOS: 35%");
+    lv_obj_set_pos(s_lbl_xy, 0, 4);
     lv_obj_set_style_text_color(s_lbl_xy, lv_color_hex(UI_ACCENT_FUZZY), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_xy, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_xy, &lv_font_montserrat_12, LV_PART_MAIN);
+
+    s_btn_evolve = make_fbtn(center, "EVOLVE:ON", 92, 26, UI_ACCENT_SETUP, UI_ACCENT_SETUP, UI_COL_BG, on_evolve, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_pos(s_btn_evolve, 248, 0);
+    s_btn_fxcc = make_fbtn(center, "FX CC:ON", 88, 26, UI_ACCENT_FUZZY, UI_ACCENT_FUZZY, UI_COL_BG, on_fxcc, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_pos(s_btn_fxcc, 346, 0);
 
     s_xy_pad = lv_obj_create(center);
     lv_obj_remove_flag(s_xy_pad, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_xy_pad, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_pos(s_xy_pad, 0, 26);
-    lv_obj_set_size(s_xy_pad, 434, 384);
+    lv_obj_set_pos(s_xy_pad, 0, 32);
+    lv_obj_set_size(s_xy_pad, 434, 378);
     lv_obj_set_style_bg_color(s_xy_pad, lv_color_hex(UI_COL_BG), LV_PART_MAIN);
     lv_obj_set_style_border_color(s_xy_pad, lv_color_hex(UI_ACCENT_FUZZY), LV_PART_MAIN);
     lv_obj_set_style_border_width(s_xy_pad, 2, LV_PART_MAIN);
@@ -459,10 +517,12 @@ static void fuzzy_techno_close(void)
     /* NOTE: fuzzy_engine keeps playing in background so you can drive GTA6 Vice / AI Art! */
     if (s_timer) { lv_timer_delete(s_timer); s_timer = NULL; }
     s_btn_play = s_lbl_play = s_lbl_clock = s_lbl_bpm = s_btn_swing = NULL;
+    s_btn_evolve = s_btn_fxcc = NULL;
     s_xy_pad = s_xy_dot = s_lbl_xy = s_sl_dens = s_sl_acid = s_lbl_dens = s_lbl_acid = NULL;
     s_btn_build = s_btn_roll = s_btn_kdrop = s_lbl_status = NULL;
     memset(s_step_leds, 0, sizeof(s_step_leds));
     memset(s_btn_styles, 0, sizeof(s_btn_styles));
+    memset(s_btn_trigs, 0, sizeof(s_btn_trigs));
     memset(s_btn_mutes, 0, sizeof(s_btn_mutes));
 }
 
