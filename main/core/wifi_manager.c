@@ -32,6 +32,8 @@ static wifi_mgr_status_t s_status;
 static httpd_handle_t s_httpd = NULL;
 static bool s_wifi_started = false;
 static bool s_sync_busy = false;
+static bool s_want_connect = false;
+static int s_retry_cnt = 0;
 
 static void url_decode(char *dst, const char *src, size_t dst_len)
 {
@@ -511,20 +513,40 @@ esp_err_t wifi_manager_sync_synology_packs(void)
 
 /* -------------------- ESP-WiFi (via ESP32-C6 ESP-Hosted) -------------------- */
 
+static void wifi_retry_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(1800));
+    if (s_wifi_started && s_want_connect && !wifi_manager_is_connected()) {
+        ESP_LOGI(TAG, "Retrying Wi-Fi connect (attempt %d)...", s_retry_cnt);
+        esp_wifi_connect();
+    }
+    vTaskDelete(NULL);
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         xSemaphoreTake(s_mux, portMAX_DELAY);
-        s_status.state = WIFI_STATE_DISCONNECTED;
+        s_status.state = s_want_connect ? WIFI_STATE_CONNECTING : WIFI_STATE_DISCONNECTED;
         s_status.ip_str[0] = '\0';
         s_status.rssi = 0;
         xSemaphoreGive(s_mux);
+        if (s_want_connect && s_retry_cnt < 8) {
+            s_retry_cnt++;
+            xTaskCreate(wifi_retry_task, "wifi_retry", 3072, NULL, 3, NULL);
+        } else if (s_want_connect) {
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            s_status.state = WIFI_STATE_DISCONNECTED;
+            xSemaphoreGive(s_mux);
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         wifi_ap_record_t ap = { 0 };
         int8_t rssi = 0;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) rssi = ap.rssi;
+        s_retry_cnt = 0;
         xSemaphoreTake(s_mux, portMAX_DELAY);
         s_status.state = WIFI_STATE_CONNECTED;
         snprintf(s_status.ip_str, sizeof(s_status.ip_str), IPSTR, IP2STR(&ev->ip_info.ip));
@@ -577,14 +599,24 @@ static void wifi_init_task(void *arg)
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    wifi_country_t eu_country = {
+        .cc = "DE",
+        .schan = 1,
+        .nchan = 13,
+        .policy = WIFI_COUNTRY_POLICY_AUTO,
+    };
+    esp_wifi_set_country(&eu_country);
     if (esp_wifi_start() != ESP_OK) goto fail;
+
+    /* Allow ESP32-C6 STA_START event to settle before first scan/connect */
+    vTaskDelay(pdMS_TO_TICKS(500));
 
     s_wifi_started = true;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_status.state = WIFI_STATE_DISCONNECTED;
     xSemaphoreGive(s_mux);
 
-    ESP_LOGI(TAG, "ESP32-C6 Wi-Fi 6 ready");
+    ESP_LOGI(TAG, "ESP32-C6 Wi-Fi 6 ready (EU ch 1-13)");
     if (saved_ssid[0] != '\0') {
         ESP_LOGI(TAG, "Auto-connecting saved SSID: %s", saved_ssid);
         wifi_manager_connect(saved_ssid, saved_pass, false);
@@ -665,7 +697,12 @@ esp_err_t wifi_manager_connect(const char *ssid, const char *password, bool save
     if (password && password[0]) {
         snprintf((char *)cfg.sta.password, sizeof(cfg.sta.password), "%s", password);
     }
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
 
+    s_want_connect = true;
+    s_retry_cnt = 0;
     esp_wifi_disconnect();
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
 
@@ -689,6 +726,7 @@ esp_err_t wifi_manager_connect(const char *ssid, const char *password, bool save
 
 esp_err_t wifi_manager_disconnect(void)
 {
+    s_want_connect = false;
     if (!s_wifi_started) return ESP_ERR_INVALID_STATE;
     return esp_wifi_disconnect();
 }
