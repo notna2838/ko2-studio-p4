@@ -27,7 +27,7 @@ jobs:
           idf.py bmgr -b esp32_p4_wifi6_touch_lcd_7b
           SDKCONFIG_DEFAULTS="sdkconfig.defaults;config/esp32p4_${{ matrix.profile }}.defaults" idf.py set-target esp32p4
           idf.py build
-          idf.py merge-bin -o "build/ko2_studio_p4_${{ matrix.profile }}_merged.bin"
+          idf.py merge-bin -o "ko2_studio_p4_${{ matrix.profile }}_merged.bin"
 
       - name: Upload firmware artifact (${{ matrix.profile }})
         uses: actions/upload-artifact@v4
