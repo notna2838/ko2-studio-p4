@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -17,8 +18,10 @@ static const char *TAG = "usb_midi_host";
 
 #define MAX_MIDI_DEVS     2
 #define MAX_RX_CALLBACKS  6
-#define TX_QUEUE_LEN      128
+#define TX_QUEUE_LEN      256
 #define USB_MIDI_PKT_SIZE 4
+#define SYSEX_RX_MAX      1024
+#define GET_PAGE_BYTES    324U
 
 typedef struct {
     bool in_use;
@@ -36,6 +39,10 @@ typedef struct {
     usb_transfer_t *in_xfer;
     usb_transfer_t *out_xfer;
     volatile bool out_busy;
+    /* Per-device SysEx RX reassembly */
+    uint8_t sysex_buf[SYSEX_RX_MAX];
+    size_t sysex_len;
+    bool sysex_active;
 } midi_dev_t;
 
 typedef struct {
@@ -54,6 +61,18 @@ static SemaphoreHandle_t s_cb_mux = NULL;
 static QueueHandle_t s_tx_queue = NULL;
 static rx_cb_slot_t s_rx_cbs[MAX_RX_CALLBACKS];
 
+/* Bidirectional TE-FS SysEx request/response synchronization */
+static SemaphoreHandle_t s_sysex_sess_mux = NULL;
+static SemaphoreHandle_t s_sysex_resp_sem = NULL;
+static volatile bool s_sysex_busy = false;
+static volatile bool s_sysex_waiting = false;
+static volatile uint16_t s_sysex_wait_req_id = 0;
+static volatile int s_sysex_resp_status = -1;
+static uint8_t *s_sysex_resp_buf = NULL;
+static size_t s_sysex_resp_cap = 0;
+static volatile size_t s_sysex_resp_len = 0;
+static uint16_t s_sysex_req_id = 0x300;
+
 static volatile uint32_t s_rx_packets = 0;
 static volatile uint32_t s_tx_packets = 0;
 static volatile uint8_t s_last_note = 0;
@@ -61,13 +80,66 @@ static volatile uint8_t s_last_vel = 0;
 static volatile uint8_t s_last_cc = 0;
 static volatile uint8_t s_last_cc_val = 0;
 static volatile uint32_t s_last_act_ms = 0;
-static volatile bool s_sysex_busy = false;
-static uint16_t s_sysex_req_id = 0x300;
 static bool s_initialized = false;
 
 static uint32_t now_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000ULL);
+}
+
+static inline uint16_t rd_u16be(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static inline uint32_t rd_u32be(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static inline void wr_u16be(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)((v >> 8) & 0xFF);
+    p[1] = (uint8_t)(v & 0xFF);
+}
+
+static inline void wr_u32be(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)((v >> 24) & 0xFF);
+    p[1] = (uint8_t)((v >> 16) & 0xFF);
+    p[2] = (uint8_t)((v >> 8) & 0xFF);
+    p[3] = (uint8_t)(v & 0xFF);
+}
+
+static size_t te_pack7(const uint8_t *raw, size_t raw_len, uint8_t *out, size_t out_max)
+{
+    size_t o = 0;
+    for (size_t off = 0; off < raw_len; off += 7) {
+        size_t chunk = (raw_len - off < 7) ? (raw_len - off) : 7;
+        if (o + 1 + chunk > out_max) break;
+        uint8_t flags = 0;
+        for (size_t bit = 0; bit < chunk; bit++) {
+            if (raw[off + bit] & 0x80) flags |= (uint8_t)(1U << bit);
+        }
+        out[o++] = flags;
+        for (size_t bit = 0; bit < chunk; bit++) {
+            out[o++] = raw[off + bit] & 0x7F;
+        }
+    }
+    return o;
+}
+
+static size_t te_unpack7(const uint8_t *enc, size_t enc_len, uint8_t *out, size_t out_max)
+{
+    size_t i = 0, o = 0;
+    while (i < enc_len && o < out_max) {
+        uint8_t flags = enc[i++];
+        for (size_t bit = 0; bit < 7 && i < enc_len && o < out_max; bit++) {
+            uint8_t b = enc[i++];
+            out[o++] = (flags & (1U << bit)) ? (uint8_t)(b | 0x80U) : b;
+        }
+    }
+    return o;
 }
 
 static void dispatch_rx_event(const usb_midi_event_t *evt)
@@ -101,23 +173,93 @@ void usb_midi_emit_internal_event(const usb_midi_event_t *evt)
 {
     if (evt == NULL) return;
     usb_midi_event_t copy = *evt;
-    if (copy.timestamp_ms == 0) {
-        copy.timestamp_ms = now_ms();
-    }
+    if (copy.timestamp_ms == 0) copy.timestamp_ms = now_ms();
     dispatch_rx_event(&copy);
 }
 
-static void parse_usb_midi_packet(uint8_t port_idx, const uint8_t pkt[4])
+static void handle_complete_sysex(const uint8_t *frame, size_t len)
+{
+    /* frame includes leading 0xF0 and trailing 0xF7 */
+    if (len < 8 || frame[0] != 0xF0 || frame[len - 1] != 0xF7) return;
+    const uint8_t *body = &frame[1];
+    size_t blen = len - 2;
+    if (blen < 5) return;
+    if (body[0] != 0x00 || body[1] != 0x20 || body[2] != 0x76) return; /* TE MFR */
+
+    if (body[4] == 0x33) {
+        /* EP-133 debug frame */
+        char msg[96] = { 0 };
+        size_t cp = (blen > 5) ? ((blen - 5 < sizeof(msg) - 1) ? (blen - 5) : (sizeof(msg) - 1)) : 0;
+        if (cp > 0) memcpy(msg, &body[5], cp);
+        ESP_LOGW(TAG, "EP-133 debug frame: %s", msg);
+        if (s_sysex_waiting) {
+            s_sysex_waiting = false;
+            s_sysex_resp_status = -2;
+            s_sysex_resp_len = 0;
+            if (s_sysex_resp_sem) xSemaphoreGive(s_sysex_resp_sem);
+        }
+        return;
+    }
+
+    if (!s_sysex_waiting) return;
+    if (blen < 9 || body[4] != 0x40 || body[7] != 0x05) return;
+
+    uint16_t expected_id = s_sysex_wait_req_id & 0x0FFFU;
+    if (body[5] != (uint8_t)(0x20U | (expected_id >> 7)) || body[6] != (uint8_t)(expected_id & 0x7FU)) {
+        return;
+    }
+
+    uint8_t status = body[8];
+    size_t ulen = 0;
+    if (s_sysex_resp_buf && s_sysex_resp_cap > 0 && blen > 9) {
+        ulen = te_unpack7(&body[9], blen - 9, s_sysex_resp_buf, s_sysex_resp_cap);
+    }
+    s_sysex_resp_status = (int)status;
+    s_sysex_resp_len = ulen;
+    s_sysex_waiting = false;
+    if (s_sysex_resp_sem) xSemaphoreGive(s_sysex_resp_sem);
+}
+
+static void feed_sysex_bytes(midi_dev_t *dev, const uint8_t *bytes, size_t count, bool is_end)
+{
+    for (size_t i = 0; i < count; i++) {
+        uint8_t b = bytes[i];
+        if (b == 0xF0) {
+            dev->sysex_len = 0;
+            dev->sysex_active = true;
+            dev->sysex_buf[dev->sysex_len++] = b;
+        } else if (dev->sysex_active) {
+            if (dev->sysex_len < SYSEX_RX_MAX) {
+                dev->sysex_buf[dev->sysex_len++] = b;
+            }
+            if (b == 0xF7) {
+                dev->sysex_active = false;
+                handle_complete_sysex(dev->sysex_buf, dev->sysex_len);
+                dev->sysex_len = 0;
+            }
+        }
+    }
+    if (is_end && dev->sysex_active) {
+        dev->sysex_active = false;
+        dev->sysex_len = 0;
+    }
+}
+
+static void parse_usb_midi_packet(midi_dev_t *dev, uint8_t port_idx, const uint8_t pkt[4])
 {
     uint8_t cin = pkt[0] & 0x0F;
     uint8_t status = pkt[1];
     uint8_t d1 = pkt[2];
     uint8_t d2 = pkt[3];
 
-    if (cin == 0) {
-        return;
-    }
+    if (cin == 0) return;
     s_rx_packets++;
+
+    /* SysEx reassembly */
+    if (cin == 0x04) { feed_sysex_bytes(dev, &pkt[1], 3, false); s_last_act_ms = now_ms(); return; }
+    if (cin == 0x05) { feed_sysex_bytes(dev, &pkt[1], 1, true);  s_last_act_ms = now_ms(); return; }
+    if (cin == 0x06) { feed_sysex_bytes(dev, &pkt[1], 2, true);  s_last_act_ms = now_ms(); return; }
+    if (cin == 0x07) { feed_sysex_bytes(dev, &pkt[1], 3, true);  s_last_act_ms = now_ms(); return; }
 
     usb_midi_event_t evt;
     memset(&evt, 0, sizeof(evt));
@@ -128,41 +270,31 @@ static void parse_usb_midi_packet(uint8_t port_idx, const uint8_t pkt[4])
     evt.timestamp_ms = now_ms();
 
     switch (cin) {
-    case 0x08: /* Note Off */
+    case 0x08:
         evt.type = MIDI_EVT_NOTE_OFF;
         evt.data2 = 0;
         dispatch_rx_event(&evt);
         break;
-    case 0x09: /* Note On (vel 0 = Note Off) */
+    case 0x09:
         evt.type = (evt.data2 > 0) ? MIDI_EVT_NOTE_ON : MIDI_EVT_NOTE_OFF;
         dispatch_rx_event(&evt);
         break;
-    case 0x0B: /* Control Change */
+    case 0x0B:
         evt.type = MIDI_EVT_CC;
         dispatch_rx_event(&evt);
         break;
-    case 0x0E: /* Pitch Bend */
+    case 0x0E:
         evt.type = MIDI_EVT_PITCH_BEND;
         evt.pitch_bend = (int16_t)(((int)(d2 & 0x7F) << 7) | (d1 & 0x7F)) - 8192;
         dispatch_rx_event(&evt);
         break;
-    case 0x0F: /* Single-byte realtime */
-        if (status == 0xF8) {
-            evt.type = MIDI_EVT_CLOCK;
-            dispatch_rx_event(&evt);
-        } else if (status == 0xFA) {
-            evt.type = MIDI_EVT_START;
-            dispatch_rx_event(&evt);
-        } else if (status == 0xFB) {
-            evt.type = MIDI_EVT_CONTINUE;
-            dispatch_rx_event(&evt);
-        } else if (status == 0xFC) {
-            evt.type = MIDI_EVT_STOP;
-            dispatch_rx_event(&evt);
-        }
+    case 0x0F:
+        if (status == 0xF8) { evt.type = MIDI_EVT_CLOCK; dispatch_rx_event(&evt); }
+        else if (status == 0xFA) { evt.type = MIDI_EVT_START; dispatch_rx_event(&evt); }
+        else if (status == 0xFB) { evt.type = MIDI_EVT_CONTINUE; dispatch_rx_event(&evt); }
+        else if (status == 0xFC) { evt.type = MIDI_EVT_STOP; dispatch_rx_event(&evt); }
         break;
     default:
-        /* SysEx replies (0x04..0x07) & others: counted in s_rx_packets */
         s_last_act_ms = evt.timestamp_ms;
         break;
     }
@@ -171,19 +303,16 @@ static void parse_usb_midi_packet(uint8_t port_idx, const uint8_t pkt[4])
 static void in_xfer_cb(usb_transfer_t *xfer)
 {
     midi_dev_t *dev = (midi_dev_t *)xfer->context;
-    if (dev == NULL || !dev->in_use) {
-        return;
-    }
+    if (dev == NULL || !dev->in_use) return;
 
     if (xfer->status == USB_TRANSFER_STATUS_COMPLETED) {
         uint8_t port_idx = (uint8_t)(dev - s_devs);
         int len = xfer->actual_num_bytes;
         for (int off = 0; off + 4 <= len; off += 4) {
-            parse_usb_midi_packet(port_idx, &xfer->data_buffer[off]);
+            parse_usb_midi_packet(dev, port_idx, &xfer->data_buffer[off]);
         }
     }
 
-    /* Resubmit IN transfer while device stays attached */
     if (dev->in_use && xfer->status != USB_TRANSFER_STATUS_NO_DEVICE &&
         xfer->status != USB_TRANSFER_STATUS_CANCELED) {
         usb_host_transfer_submit(xfer);
@@ -193,21 +322,14 @@ static void in_xfer_cb(usb_transfer_t *xfer)
 static void out_xfer_cb(usb_transfer_t *xfer)
 {
     midi_dev_t *dev = (midi_dev_t *)xfer->context;
-    if (dev != NULL) {
-        dev->out_busy = false;
-    }
+    if (dev != NULL) dev->out_busy = false;
 }
 
 static void read_product_string(usb_device_handle_t dev_hdl, const usb_device_desc_t *dev_desc, char *out, size_t out_len)
 {
     snprintf(out, out_len, "USB MIDI (%04X:%04X)", dev_desc->idVendor, dev_desc->idProduct);
-
     if (dev_desc->idVendor == 0x2367) {
-        if (dev_desc->idProduct == 0x0011 || dev_desc->idProduct == 0x0012 || dev_desc->idProduct == 0x0033) {
-            snprintf(out, out_len, "EP-133 K.O. II");
-        } else {
-            snprintf(out, out_len, "Teenage Eng. (%04X)", dev_desc->idProduct);
-        }
+        snprintf(out, out_len, "EP-133 K.O. II");
     }
 
     usb_device_info_t info;
@@ -226,35 +348,25 @@ static void read_product_string(usb_device_handle_t dev_hdl, const usb_device_de
 }
 
 static bool find_midi_endpoints(const usb_config_desc_t *cfg_desc,
-                                uint8_t *out_intf,
-                                uint8_t *out_alt,
-                                uint8_t *out_ep_in,
-                                uint16_t *out_in_mps,
-                                uint8_t *out_ep_out,
-                                uint16_t *out_out_mps)
+                                uint8_t *out_intf, uint8_t *out_alt,
+                                uint8_t *out_ep_in, uint16_t *out_in_mps,
+                                uint8_t *out_ep_out, uint16_t *out_out_mps)
 {
     int offset = 0;
     const usb_standard_desc_t *desc = (const usb_standard_desc_t *)cfg_desc;
     bool in_midi_intf = false;
-    uint8_t cur_intf = 0;
-    uint8_t cur_alt = 0;
-    uint8_t ep_in = 0, ep_out = 0;
+    uint8_t cur_intf = 0, cur_alt = 0, ep_in = 0, ep_out = 0;
     uint16_t in_mps = 64, out_mps = 64;
 
     while (desc != NULL) {
         if (desc->bDescriptorType == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
             const usb_intf_desc_t *intf = (const usb_intf_desc_t *)desc;
-            /* If we already found endpoints on a previous MIDI interface, stop */
-            if (in_midi_intf && (ep_in != 0 || ep_out != 0)) {
-                break;
-            }
-            /* USB Audio Class (0x01), MIDI Streaming SubClass (0x03) */
+            if (in_midi_intf && (ep_in != 0 || ep_out != 0)) break;
             if (intf->bInterfaceClass == 0x01 && intf->bInterfaceSubClass == 0x03) {
                 in_midi_intf = true;
                 cur_intf = intf->bInterfaceNumber;
                 cur_alt = intf->bAlternateSetting;
-                ep_in = 0;
-                ep_out = 0;
+                ep_in = ep_out = 0;
             } else {
                 in_midi_intf = false;
             }
@@ -263,25 +375,16 @@ static bool find_midi_endpoints(const usb_config_desc_t *cfg_desc,
             uint8_t xfer_type = ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK;
             if (xfer_type == USB_BM_ATTRIBUTES_XFER_BULK || xfer_type == USB_BM_ATTRIBUTES_XFER_INT) {
                 if (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK) {
-                    if (ep_in == 0) {
-                        ep_in = ep->bEndpointAddress;
-                        in_mps = ep->wMaxPacketSize;
-                    }
+                    if (ep_in == 0) { ep_in = ep->bEndpointAddress; in_mps = ep->wMaxPacketSize; }
                 } else {
-                    if (ep_out == 0) {
-                        ep_out = ep->bEndpointAddress;
-                        out_mps = ep->wMaxPacketSize;
-                    }
+                    if (ep_out == 0) { ep_out = ep->bEndpointAddress; out_mps = ep->wMaxPacketSize; }
                 }
             }
         }
         desc = usb_parse_next_descriptor(desc, cfg_desc->wTotalLength, &offset);
     }
 
-    if (ep_in == 0 && ep_out == 0) {
-        return false;
-    }
-
+    if (ep_in == 0 && ep_out == 0) return false;
     *out_intf = cur_intf;
     *out_alt = cur_alt;
     *out_ep_in = ep_in;
@@ -294,10 +397,7 @@ static bool find_midi_endpoints(const usb_config_desc_t *cfg_desc,
 static void attach_device(uint8_t dev_addr)
 {
     usb_device_handle_t dev_hdl = NULL;
-    if (usb_host_device_open(s_client_hdl, dev_addr, &dev_hdl) != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to open USB dev addr %u", dev_addr);
-        return;
-    }
+    if (usb_host_device_open(s_client_hdl, dev_addr, &dev_hdl) != ESP_OK) return;
 
     const usb_device_desc_t *dev_desc = NULL;
     const usb_config_desc_t *cfg_desc = NULL;
@@ -310,14 +410,11 @@ static void attach_device(uint8_t dev_addr)
     uint8_t intf = 0, alt = 0, ep_in = 0, ep_out = 0;
     uint16_t in_mps = 64, out_mps = 64;
     if (!find_midi_endpoints(cfg_desc, &intf, &alt, &ep_in, &in_mps, &ep_out, &out_mps)) {
-        ESP_LOGI(TAG, "USB dev %04X:%04X has no MIDI Streaming interface (skipping)",
-                 dev_desc->idVendor, dev_desc->idProduct);
         usb_host_device_close(s_client_hdl, dev_hdl);
         return;
     }
 
     if (usb_host_interface_claim(s_client_hdl, dev_hdl, intf, alt) != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to claim MIDI interface %u", intf);
         usb_host_device_close(s_client_hdl, dev_hdl);
         return;
     }
@@ -325,10 +422,7 @@ static void attach_device(uint8_t dev_addr)
     xSemaphoreTake(s_dev_mux, portMAX_DELAY);
     midi_dev_t *slot = NULL;
     for (int i = 0; i < MAX_MIDI_DEVS; i++) {
-        if (!s_devs[i].in_use) {
-            slot = &s_devs[i];
-            break;
-        }
+        if (!s_devs[i].in_use) { slot = &s_devs[i]; break; }
     }
     if (slot == NULL) {
         xSemaphoreGive(s_dev_mux);
@@ -380,23 +474,10 @@ static void detach_device(usb_device_handle_t dev_hdl)
             midi_dev_t *slot = &s_devs[i];
             ESP_LOGI(TAG, "USB MIDI Disconnected: %s", slot->product_name);
             slot->in_use = false;
-
-            if (slot->ep_in != 0) {
-                usb_host_endpoint_halt(dev_hdl, slot->ep_in);
-                usb_host_endpoint_flush(dev_hdl, slot->ep_in);
-            }
-            if (slot->ep_out != 0) {
-                usb_host_endpoint_halt(dev_hdl, slot->ep_out);
-                usb_host_endpoint_flush(dev_hdl, slot->ep_out);
-            }
-            if (slot->in_xfer) {
-                usb_host_transfer_free(slot->in_xfer);
-                slot->in_xfer = NULL;
-            }
-            if (slot->out_xfer) {
-                usb_host_transfer_free(slot->out_xfer);
-                slot->out_xfer = NULL;
-            }
+            if (slot->ep_in != 0) { usb_host_endpoint_halt(dev_hdl, slot->ep_in); usb_host_endpoint_flush(dev_hdl, slot->ep_in); }
+            if (slot->ep_out != 0) { usb_host_endpoint_halt(dev_hdl, slot->ep_out); usb_host_endpoint_flush(dev_hdl, slot->ep_out); }
+            if (slot->in_xfer) { usb_host_transfer_free(slot->in_xfer); slot->in_xfer = NULL; }
+            if (slot->out_xfer) { usb_host_transfer_free(slot->out_xfer); slot->out_xfer = NULL; }
             usb_host_interface_release(s_client_hdl, dev_hdl, slot->intf_num);
             usb_host_device_close(s_client_hdl, dev_hdl);
             memset(slot, 0, sizeof(*slot));
@@ -409,30 +490,23 @@ static void detach_device(usb_device_handle_t dev_hdl)
 static void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg)
 {
     (void)arg;
-    if (event_msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
-        attach_device(event_msg->new_dev.address);
-    } else if (event_msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) {
-        detach_device(event_msg->dev_gone.dev_hdl);
-    }
+    if (event_msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) attach_device(event_msg->new_dev.address);
+    else if (event_msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) detach_device(event_msg->dev_gone.dev_hdl);
 }
 
 static void usb_lib_task(void *arg)
 {
     (void)arg;
-    while (1) {
-        uint32_t event_flags = 0;
-        usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
-    }
+    while (1) { uint32_t f = 0; usb_host_lib_handle_events(portMAX_DELAY, &f); }
 }
 
 static void usb_client_task(void *arg)
 {
     (void)arg;
-    while (1) {
-        usb_host_client_handle_events(s_client_hdl, pdMS_TO_TICKS(50));
-    }
+    while (1) { usb_host_client_handle_events(s_client_hdl, pdMS_TO_TICKS(50)); }
 }
 
+/* Fixed TX task: splits any coalesced batch into <= ep_out_mps chunks (e.g. 32B on EP-133) — NEVER drops SysEx tail! */
 static void usb_tx_task(void *arg)
 {
     (void)arg;
@@ -440,14 +514,12 @@ static void usb_tx_task(void *arg)
     uint8_t batch[64];
 
     while (1) {
-        if (xQueueReceive(s_tx_queue, &first, portMAX_DELAY) != pdTRUE) {
-            continue;
-        }
+        if (xQueueReceive(s_tx_queue, &first, portMAX_DELAY) != pdTRUE) continue;
+
         size_t batch_len = 0;
         memcpy(&batch[batch_len], first.pkt, USB_MIDI_PKT_SIZE);
         batch_len += USB_MIDI_PKT_SIZE;
 
-        /* Coalesce queued packets up to 64 bytes (standard Full-Speed Bulk MPS) */
         tx_pkt_t next;
         while (batch_len + USB_MIDI_PKT_SIZE <= sizeof(batch) &&
                xQueueReceive(s_tx_queue, &next, 0) == pdTRUE) {
@@ -455,29 +527,37 @@ static void usb_tx_task(void *arg)
             batch_len += USB_MIDI_PKT_SIZE;
         }
 
-        if (xSemaphoreTake(s_dev_mux, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (xSemaphoreTake(s_dev_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
             for (int i = 0; i < MAX_MIDI_DEVS; i++) {
                 midi_dev_t *dev = &s_devs[i];
-                if (!dev->in_use || dev->out_xfer == NULL) {
-                    continue;
-                }
-                int wait_ms = 0;
-                while (dev->out_busy && wait_ms < 25) {
-                    vTaskDelay(pdMS_TO_TICKS(1));
-                    wait_ms++;
-                }
-                if (dev->out_busy || !dev->in_use) {
-                    continue;
-                }
-                size_t send_len = (batch_len <= dev->ep_out_mps) ? batch_len : dev->ep_out_mps;
-                memcpy(dev->out_xfer->data_buffer, batch, send_len);
-                dev->out_xfer->num_bytes = (int)send_len;
-                dev->out_busy = true;
-                if (usb_host_transfer_submit(dev->out_xfer) == ESP_OK) {
-                    s_tx_packets += (uint32_t)(send_len / 4);
-                    s_last_act_ms = now_ms();
-                } else {
-                    dev->out_busy = false;
+                if (!dev->in_use || dev->out_xfer == NULL || dev->ep_out_mps < 4) continue;
+
+                size_t mps = (size_t)(dev->ep_out_mps & ~3U);
+                if (mps < 4) mps = 4;
+
+                size_t off = 0;
+                while (off < batch_len && dev->in_use) {
+                    int wait_ms = 0;
+                    while (dev->out_busy && wait_ms < 60) {
+                        vTaskDelay(pdMS_TO_TICKS(1));
+                        wait_ms++;
+                    }
+                    if (dev->out_busy || !dev->in_use) break;
+
+                    size_t chunk = batch_len - off;
+                    if (chunk > mps) chunk = mps;
+
+                    memcpy(dev->out_xfer->data_buffer, &batch[off], chunk);
+                    dev->out_xfer->num_bytes = (int)chunk;
+                    dev->out_busy = true;
+                    if (usb_host_transfer_submit(dev->out_xfer) == ESP_OK) {
+                        s_tx_packets += (uint32_t)(chunk / 4);
+                        s_last_act_ms = now_ms();
+                    } else {
+                        dev->out_busy = false;
+                        break;
+                    }
+                    off += chunk;
                 }
             }
             xSemaphoreGive(s_dev_mux);
@@ -487,14 +567,14 @@ static void usb_tx_task(void *arg)
 
 esp_err_t usb_midi_host_init(void)
 {
-    if (s_initialized) {
-        return ESP_OK;
-    }
+    if (s_initialized) return ESP_OK;
 
     s_dev_mux = xSemaphoreCreateMutex();
     s_cb_mux = xSemaphoreCreateMutex();
+    s_sysex_sess_mux = xSemaphoreCreateMutex();
+    s_sysex_resp_sem = xSemaphoreCreateBinary();
     s_tx_queue = xQueueCreate(TX_QUEUE_LEN, sizeof(tx_pkt_t));
-    if (!s_dev_mux || !s_cb_mux || !s_tx_queue) {
+    if (!s_dev_mux || !s_cb_mux || !s_sysex_sess_mux || !s_sysex_resp_sem || !s_tx_queue) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -527,7 +607,7 @@ esp_err_t usb_midi_host_init(void)
     xTaskCreate(usb_tx_task, "usb_midi_tx", 3072, NULL, 5, NULL);
 
     s_initialized = true;
-    ESP_LOGI(TAG, "USB Host MIDI ready (plug EP-133 K.O. II into USB-A Host port)");
+    ESP_LOGI(TAG, "USB Host MIDI ready (bidirectional SysEx + multi-packet MPS chunking)");
     return ESP_OK;
 }
 
@@ -586,7 +666,7 @@ void usb_midi_get_status(usb_midi_status_t *out)
 
 bool usb_midi_is_connected(void)
 {
-    usb_midi_status_t st;
+    usb_midi_status_t st = { 0 };
     usb_midi_get_status(&st);
     return st.connected;
 }
@@ -614,165 +694,433 @@ esp_err_t usb_midi_send_cc(uint8_t channel, uint8_t cc, uint8_t value)
     return enqueue_pkt(0x0B, (uint8_t)(0xB0 | (channel & 0x0F)), cc & 0x7F, value & 0x7F);
 }
 
-esp_err_t usb_midi_send_clock(void)
-{
-    return enqueue_pkt(0x0F, 0xF8, 0, 0);
-}
-
-esp_err_t usb_midi_send_start(void)
-{
-    return enqueue_pkt(0x0F, 0xFA, 0, 0);
-}
-
-esp_err_t usb_midi_send_stop(void)
-{
-    return enqueue_pkt(0x0F, 0xFC, 0, 0);
-}
+esp_err_t usb_midi_send_clock(void) { return enqueue_pkt(0x0F, 0xF8, 0, 0); }
+esp_err_t usb_midi_send_start(void) { return enqueue_pkt(0x0F, 0xFA, 0, 0); }
+esp_err_t usb_midi_send_stop(void)  { return enqueue_pkt(0x0F, 0xFC, 0, 0); }
 
 esp_err_t usb_midi_send_all_notes_off(void)
 {
-    for (uint8_t ch = 0; ch < 16; ch++) {
-        usb_midi_send_cc(ch, 123, 0);
-    }
+    for (uint8_t ch = 0; ch < 16; ch++) usb_midi_send_cc(ch, 123, 0);
     return usb_midi_send_stop();
 }
 
 esp_err_t usb_midi_send_sysex(const uint8_t *data, size_t len)
 {
-    if (!s_initialized || !s_tx_queue || !data || len < 2) {
-        return ESP_ERR_INVALID_ARG;
-    }
+    if (!s_initialized || !s_tx_queue || !data || len < 2) return ESP_ERR_INVALID_ARG;
     size_t i = 0;
     while (i < len) {
         size_t rem = len - i;
         tx_pkt_t p = { .pkt = { 0, 0, 0, 0 } };
         if (rem > 3) {
-            p.pkt[0] = 0x04; /* SysEx start or continue (3 bytes) */
-            p.pkt[1] = data[i];
-            p.pkt[2] = data[i + 1];
-            p.pkt[3] = data[i + 2];
+            p.pkt[0] = 0x04;
+            p.pkt[1] = data[i]; p.pkt[2] = data[i + 1]; p.pkt[3] = data[i + 2];
             i += 3;
         } else if (rem == 3) {
-            p.pkt[0] = 0x07; /* SysEx ends with 3 bytes */
-            p.pkt[1] = data[i];
-            p.pkt[2] = data[i + 1];
-            p.pkt[3] = data[i + 2];
+            p.pkt[0] = 0x07;
+            p.pkt[1] = data[i]; p.pkt[2] = data[i + 1]; p.pkt[3] = data[i + 2];
             i += 3;
         } else if (rem == 2) {
-            p.pkt[0] = 0x06; /* SysEx ends with 2 bytes */
-            p.pkt[1] = data[i];
-            p.pkt[2] = data[i + 1];
+            p.pkt[0] = 0x06;
+            p.pkt[1] = data[i]; p.pkt[2] = data[i + 1];
             i += 2;
         } else {
-            p.pkt[0] = 0x05; /* SysEx ends with 1 byte */
+            p.pkt[0] = 0x05;
             p.pkt[1] = data[i];
             i += 1;
         }
-        if (xQueueSend(s_tx_queue, &p, pdMS_TO_TICKS(50)) != pdTRUE) {
+        if (xQueueSend(s_tx_queue, &p, pdMS_TO_TICKS(200)) != pdTRUE) {
             return ESP_ERR_TIMEOUT;
         }
     }
     return ESP_OK;
 }
 
-/* --- Teenage Engineering EP-133 OS 2.5.1 SysEx FILE Protocol Project Switch --- */
+/* ==================== Bidirectional EP-133 OS 2.5.1 TE-FS Engine ==================== */
 
-static size_t te_pack7(const uint8_t *raw, size_t raw_len, uint8_t *out, size_t out_max)
+bool usb_midi_ep133_is_busy(void) { return s_sysex_busy; }
+
+bool usb_midi_ep133_acquire_session(void)
 {
-    size_t o = 0;
-    for (size_t off = 0; off < raw_len; off += 7) {
-        size_t chunk = (raw_len - off < 7) ? (raw_len - off) : 7;
-        if (o + 1 + chunk > out_max) break;
-        uint8_t flags = 0;
-        for (size_t bit = 0; bit < chunk; bit++) {
-            if (raw[off + bit] & 0x80) flags |= (uint8_t)(1U << bit);
-        }
-        out[o++] = flags;
-        for (size_t bit = 0; bit < chunk; bit++) {
-            out[o++] = raw[off + bit] & 0x7F;
-        }
-    }
-    return o;
+    if (!s_sysex_sess_mux) return false;
+    if (xSemaphoreTake(s_sysex_sess_mux, 0) != pdTRUE) return false;
+    s_sysex_busy = true;
+    return true;
 }
 
-static void te_send_file_cmd(const uint8_t *payload, size_t payload_len)
+void usb_midi_ep133_release_session(void)
 {
-    uint8_t frame[192];
-    uint16_t req_id = s_sysex_req_id++ & 0x0FFF;
+    s_sysex_busy = false;
+    if (s_sysex_sess_mux) xSemaphoreGive(s_sysex_sess_mux);
+}
+
+static esp_err_t te_file_request(const uint8_t *payload, size_t payload_len,
+                                 uint8_t *resp_out, size_t resp_cap, size_t *resp_len,
+                                 uint32_t timeout_ms)
+{
+    if (!usb_midi_is_connected()) return ESP_ERR_INVALID_STATE;
+    if (payload_len > 540) return ESP_ERR_INVALID_ARG;
+
+    uint8_t *frame = (uint8_t *)heap_caps_malloc(768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!frame) frame = malloc(768);
+    if (!frame) return ESP_ERR_NO_MEM;
+
+    uint16_t req_id = s_sysex_req_id++ & 0x0FFFU;
     size_t pos = 0;
     frame[pos++] = 0xF0;
-    frame[pos++] = 0x00; /* TE MFR */
+    frame[pos++] = 0x00;
     frame[pos++] = 0x20;
     frame[pos++] = 0x76;
-    frame[pos++] = 0x33; /* EP-133 product */
-    frame[pos++] = 0x40; /* Protocol marker */
-    frame[pos++] = (uint8_t)(0x40 | 0x20 | ((req_id >> 7) & 0x1F));
-    frame[pos++] = (uint8_t)(req_id & 0x7F);
-    frame[pos++] = 0x05; /* CMD_FILE */
-    pos += te_pack7(payload, payload_len, &frame[pos], sizeof(frame) - pos - 1);
+    frame[pos++] = 0x33;
+    frame[pos++] = 0x40;
+    frame[pos++] = (uint8_t)(0x40U | 0x20U | ((req_id >> 7) & 0x1FU));
+    frame[pos++] = (uint8_t)(req_id & 0x7FU);
+    frame[pos++] = 0x05;
+    pos += te_pack7(payload, payload_len, &frame[pos], 768 - pos - 1);
     frame[pos++] = 0xF7;
-    usb_midi_send_sysex(frame, pos);
+
+    /* Drain stale semaphore */
+    xSemaphoreTake(s_sysex_resp_sem, 0);
+    s_sysex_resp_buf = resp_out;
+    s_sysex_resp_cap = resp_cap;
+    s_sysex_resp_len = 0;
+    s_sysex_resp_status = -1;
+    s_sysex_wait_req_id = req_id;
+    s_sysex_waiting = true;
+
+    esp_err_t err = usb_midi_send_sysex(frame, pos);
+    free(frame);
+    if (err != ESP_OK) {
+        s_sysex_waiting = false;
+        return err;
+    }
+
+    if (xSemaphoreTake(s_sysex_resp_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        s_sysex_waiting = false;
+        ESP_LOGW(TAG, "EP-133 SysEx req 0x%03X timed out (%u ms)", req_id, (unsigned)timeout_ms);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    if (resp_len) *resp_len = s_sysex_resp_len;
+    if (s_sysex_resp_status != 0) {
+        ESP_LOGW(TAG, "EP-133 SysEx req 0x%03X rejected (status=%d)", req_id, s_sysex_resp_status);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
-static void te_send_set_meta_active(uint16_t node_id, uint16_t active_val)
+esp_err_t usb_midi_ep133_init_session(uint32_t *out_chunk_size)
 {
-    uint8_t payload[64];
-    char json[32];
-    int jlen = snprintf(json, sizeof(json), "{\"active\":%u}", (unsigned)active_val);
-    size_t p = 0;
-    payload[p++] = 0x07; /* META */
-    payload[p++] = 0x01; /* SET */
-    payload[p++] = (uint8_t)((node_id >> 8) & 0xFF);
-    payload[p++] = (uint8_t)(node_id & 0xFF);
-    memcpy(&payload[p], json, (size_t)jlen);
-    p += (size_t)jlen;
-    payload[p++] = 0x00;
-    te_send_file_cmd(payload, p);
+    uint8_t req[6] = { 0x01, 0x01, 0x00, 0x40, 0x00, 0x00 };
+    uint8_t resp[64] = { 0 };
+    size_t rlen = 0;
+    esp_err_t err = te_file_request(req, sizeof(req), resp, sizeof(resp), &rlen, 3500);
+    if (err != ESP_OK) return err;
+    uint32_t cs = 512;
+    if (rlen >= 5) {
+        uint32_t v = rd_u32be(&resp[1]);
+        if (v >= 64 && v <= 1024) cs = v;
+    }
+    if (out_chunk_size) *out_chunk_size = cs;
+    return ESP_OK;
+}
+
+esp_err_t usb_midi_ep133_get_meta(uint16_t node, char *json_out, size_t json_cap)
+{
+    if (!json_out || json_cap < 4) return ESP_ERR_INVALID_ARG;
+    json_out[0] = '\0';
+    size_t pos = 0;
+    uint8_t resp[400];
+
+    for (uint16_t page = 0; page < 16; page++) {
+        uint8_t req[6] = { 0x07, 0x02, 0, 0, 0, 0 };
+        wr_u16be(&req[2], node);
+        wr_u16be(&req[4], page);
+        size_t rlen = 0;
+        esp_err_t err = te_file_request(req, sizeof(req), resp, sizeof(resp), &rlen, 3500);
+        if (err != ESP_OK) return err;
+        if (rlen <= 2) break;
+        if (rd_u16be(resp) != page) return ESP_ERR_INVALID_RESPONSE;
+
+        size_t slice_end = rlen;
+        bool has_zero = false;
+        for (size_t i = 2; i < rlen; i++) {
+            if (resp[i] == 0) { slice_end = i; has_zero = true; break; }
+        }
+        size_t copy_n = slice_end - 2;
+        if (pos + copy_n >= json_cap) copy_n = json_cap - 1 - pos;
+        if (copy_n > 0) {
+            memcpy(&json_out[pos], &resp[2], copy_n);
+            pos += copy_n;
+            json_out[pos] = '\0';
+        }
+        if (has_zero || resp[rlen - 1] == 0) break;
+    }
+    return ESP_OK;
+}
+
+esp_err_t usb_midi_ep133_set_meta(uint16_t node, const char *json_str)
+{
+    if (!json_str) return ESP_ERR_INVALID_ARG;
+    size_t jlen = strlen(json_str);
+    if (jlen > 240) return ESP_ERR_INVALID_ARG;
+    uint8_t req[256];
+    req[0] = 0x07;
+    req[1] = 0x01;
+    wr_u16be(&req[2], node);
+    memcpy(&req[4], json_str, jlen);
+    req[4 + jlen] = 0x00;
+
+    uint8_t resp[32];
+    size_t rlen = 0;
+    return te_file_request(req, 5 + jlen, resp, sizeof(resp), &rlen, 4000);
+}
+
+esp_err_t usb_midi_ep133_list_nodes(uint16_t parent_node, ep133_node_t *out, size_t max_nodes,
+                                    size_t *out_count, volatile bool *cancel_flag)
+{
+    if (out_count) *out_count = 0;
+    if (!out || max_nodes == 0) return ESP_ERR_INVALID_ARG;
+
+    uint8_t *resp = (uint8_t *)heap_caps_malloc(512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp) resp = malloc(512);
+    if (!resp) return ESP_ERR_NO_MEM;
+
+    size_t count = 0;
+    esp_err_t err = ESP_OK;
+
+    for (uint16_t page = 0; page < 256 && count < max_nodes; page++) {
+        if (cancel_flag && *cancel_flag) { err = ESP_ERR_INVALID_STATE; break; }
+        uint8_t req[5] = { 0x04, 0, 0, 0, 0 };
+        wr_u16be(&req[1], page);
+        wr_u16be(&req[3], parent_node);
+        size_t rlen = 0;
+        err = te_file_request(req, sizeof(req), resp, 512, &rlen, 4000);
+        if (err != ESP_OK) break;
+        if (rlen <= 2) break;
+        if (rd_u16be(resp) != page) { err = ESP_ERR_INVALID_RESPONSE; break; }
+
+        size_t off = 2;
+        while (off + 7 <= rlen && count < max_nodes) {
+            ep133_node_t *n = &out[count++];
+            memset(n, 0, sizeof(*n));
+            n->id = rd_u16be(&resp[off]);
+            n->flags = resp[off + 2];
+            n->size = rd_u32be(&resp[off + 3]);
+            size_t nend = off + 7;
+            while (nend < rlen && resp[nend] != 0) nend++;
+            size_t nlen = nend - (off + 7);
+            if (nlen >= sizeof(n->name)) nlen = sizeof(n->name) - 1;
+            if (nlen > 0) memcpy(n->name, &resp[off + 7], nlen);
+            n->name[nlen] = '\0';
+            off = nend + 1;
+        }
+    }
+
+    free(resp);
+    if (out_count) *out_count = count;
+    return err;
+}
+
+esp_err_t usb_midi_ep133_file_read(uint16_t fid, ep133_read_chunk_cb_t cb, void *ctx,
+                                   uint32_t *out_size, volatile bool *cancel_flag)
+{
+    if (!cb) return ESP_ERR_INVALID_ARG;
+    uint8_t *resp = (uint8_t *)heap_caps_malloc(512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp) resp = malloc(512);
+    if (!resp) return ESP_ERR_NO_MEM;
+
+    uint8_t open_req[8] = { 0x03, 0x00, 0, 0, 0, 0, 0, 0 };
+    wr_u16be(&open_req[2], fid);
+    size_t rlen = 0;
+    esp_err_t err = te_file_request(open_req, sizeof(open_req), resp, 512, &rlen, 5000);
+    if (err != ESP_OK || rlen < 7) {
+        free(resp);
+        return (err == ESP_OK) ? ESP_ERR_INVALID_RESPONSE : err;
+    }
+
+    uint32_t total_size = rd_u32be(&resp[3]);
+    if (out_size) *out_size = total_size;
+
+    uint32_t page_count = (total_size + GET_PAGE_BYTES - 1U) / GET_PAGE_BYTES;
+    uint32_t written = 0;
+
+    for (uint32_t page = 0; page < page_count; page++) {
+        if (cancel_flag && *cancel_flag) { err = ESP_ERR_INVALID_STATE; break; }
+        uint8_t pg_req[4] = { 0x03, 0x01, (uint8_t)((page >> 8) & 0xFF), (uint8_t)(page & 0xFF) };
+        rlen = 0;
+        err = te_file_request(pg_req, sizeof(pg_req), resp, 512, &rlen, 5000);
+        if (err != ESP_OK || rlen < 2 || rd_u16be(resp) != (uint16_t)page) {
+            err = (err == ESP_OK) ? ESP_ERR_INVALID_RESPONSE : err;
+            break;
+        }
+        size_t take = rlen - 2;
+        if (written + take > total_size) take = total_size - written;
+        if (take > 0 && !cb(&resp[2], take, written, total_size, ctx)) {
+            err = ESP_FAIL;
+            break;
+        }
+        written += (uint32_t)take;
+        if (written >= total_size) break;
+        vTaskDelay(pdMS_TO_TICKS(4));
+    }
+
+    free(resp);
+    return err;
+}
+
+static size_t calc_put_payload_bytes(uint32_t device_chunk_size)
+{
+    if (device_chunk_size < 64) return 433;
+    int max_packed = (int)device_chunk_size - 6;
+    const int overhead = 11;
+    if (max_packed <= overhead) return 433;
+    int avail = max_packed - 1 - overhead;
+    int res = avail - (avail / 8);
+    if (res < 32) res = 32;
+    if (res > 433) res = 433;
+    return (size_t)res;
+}
+
+esp_err_t usb_midi_ep133_file_write(uint16_t fid, const uint8_t *data, size_t len,
+                                    uint16_t parent_id, const char *name, uint8_t flags,
+                                    ep133_prog_cb_t prog_cb, void *ctx, volatile bool *cancel_flag)
+{
+    if (!data && len > 0) return ESP_ERR_INVALID_ARG;
+
+    uint32_t chunk_size = 512;
+    esp_err_t err = usb_midi_ep133_init_session(&chunk_size);
+    if (err != ESP_OK) return err;
+
+    size_t payload_max = calc_put_payload_bytes(chunk_size);
+    uint8_t *req = (uint8_t *)heap_caps_malloc(512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!req) req = malloc(512);
+    if (!req) return ESP_ERR_NO_MEM;
+
+    /* 1. PUT OPEN */
+    char clean_name[33] = { 0 };
+    snprintf(clean_name, sizeof(clean_name), "%s", (name && name[0]) ? name : "01");
+    size_t nlen = strlen(clean_name);
+    req[0] = 0x02;
+    req[1] = 0x00;
+    req[2] = flags;
+    wr_u16be(&req[3], fid);
+    wr_u16be(&req[5], parent_id);
+    wr_u32be(&req[7], (uint32_t)len);
+    memcpy(&req[11], clean_name, nlen);
+    req[11 + nlen] = 0x00;
+
+    uint8_t resp[32];
+    size_t rlen = 0;
+    err = te_file_request(req, 12 + nlen, resp, sizeof(resp), &rlen, 15000);
+    if (err != ESP_OK) { free(req); return err; }
+
+    /* 2. PUT DATA PAGES */
+    uint16_t page = 0;
+    size_t off = 0;
+    while (off < len) {
+        if (cancel_flag && *cancel_flag) { err = ESP_ERR_INVALID_STATE; break; }
+        size_t take = len - off;
+        if (take > payload_max) take = payload_max;
+        req[0] = 0x02;
+        req[1] = 0x01;
+        wr_u16be(&req[2], page);
+        memcpy(&req[4], &data[off], take);
+        err = te_file_request(req, 4 + take, resp, sizeof(resp), &rlen, 15000);
+        if (err != ESP_OK) break;
+        off += take;
+        page++;
+        if (prog_cb) prog_cb((uint32_t)off, (uint32_t)len, ctx);
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    /* 3. PUT EOF (empty final page) + session re-init */
+    if (err == ESP_OK) {
+        uint8_t eof_req[4] = { 0x02, 0x01, 0, 0 };
+        wr_u16be(&eof_req[2], page);
+        err = te_file_request(eof_req, sizeof(eof_req), resp, sizeof(resp), &rlen, 15000);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        if (err == ESP_OK) usb_midi_ep133_init_session(NULL);
+    }
+
+    free(req);
+    return err;
+}
+
+esp_err_t usb_midi_ep133_file_delete(uint16_t fid)
+{
+    uint8_t req[3] = { 0x06, (uint8_t)((fid >> 8) & 0xFF), (uint8_t)(fid & 0xFF) };
+    uint8_t resp[32];
+    size_t rlen = 0;
+    return te_file_request(req, sizeof(req), resp, sizeof(resp), &rlen, 10000);
+}
+
+esp_err_t usb_midi_ep133_reload_project(uint8_t project_num, bool cycle)
+{
+    if (project_num < 1 || project_num > 9) return ESP_ERR_INVALID_ARG;
+    uint16_t target_node = (uint16_t)(EP133_NODE_FIRST_PROJECT + (uint16_t)(project_num - 1U) * EP133_NODES_PER_PROJECT);
+    uint16_t group_root = (uint16_t)(target_node + 100U);
+    uint16_t group_a = (uint16_t)(target_node + 200U);
+
+    esp_err_t err = usb_midi_ep133_init_session(NULL);
+    if (err != ESP_OK) return err;
+
+    char jbuf[40];
+    if (cycle) {
+        ep133_node_t projs[12];
+        size_t pcnt = 0;
+        if (usb_midi_ep133_list_nodes(EP133_NODE_PROJECTS, projs, 12, &pcnt, NULL) == ESP_OK) {
+            for (size_t i = 0; i < pcnt; i++) {
+                if (projs[i].id != target_node && projs[i].id >= EP133_NODE_FIRST_PROJECT) {
+                    snprintf(jbuf, sizeof(jbuf), "{\"active\":%u}", (unsigned)projs[i].id);
+                    usb_midi_ep133_set_meta(EP133_NODE_PROJECTS, jbuf);
+                    vTaskDelay(pdMS_TO_TICKS(220));
+                    break;
+                }
+            }
+        }
+    }
+
+    snprintf(jbuf, sizeof(jbuf), "{\"active\":%u}", (unsigned)target_node);
+    err = usb_midi_ep133_set_meta(EP133_NODE_PROJECTS, jbuf);
+    if (err != ESP_OK) return err;
+    vTaskDelay(pdMS_TO_TICKS(320));
+
+    snprintf(jbuf, sizeof(jbuf), "{\"active\":%u}", (unsigned)group_a);
+    usb_midi_ep133_set_meta(group_root, jbuf);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    snprintf(jbuf, sizeof(jbuf), "{\"active\":%u}", (unsigned)(group_a + 1U));
+    usb_midi_ep133_set_meta(group_a, jbuf);
+    return ESP_OK;
 }
 
 static void ep133_switch_task(void *arg)
 {
     uint8_t project_num = (uint8_t)(uintptr_t)arg;
-    uint16_t target_node = (uint16_t)(3000U + (uint16_t)(project_num - 1U) * 1000U);
-    uint16_t group_root = (uint16_t)(target_node + 100U);
-    uint16_t group_a = (uint16_t)(target_node + 200U);
+    uint16_t target_node = (uint16_t)(EP133_NODE_FIRST_PROJECT + (uint16_t)(project_num - 1U) * EP133_NODES_PER_PROJECT);
 
-    ESP_LOGI(TAG, "EP-133 SysEx switching to Project P0%u (node %u)", project_num, target_node);
+    ESP_LOGI(TAG, "EP-133 bidirectional SysEx switch -> Project P0%u (node %u)", project_num, target_node);
+    esp_err_t err = usb_midi_ep133_reload_project(project_num, false);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "EP-133 ACKed switch to Project P0%u!", project_num);
+    } else {
+        ESP_LOGW(TAG, "EP-133 SysEx switch to P0%u failed: %s", project_num, esp_err_to_name(err));
+    }
 
-    /* 1. FILE INIT */
-    const uint8_t init_cmd[6] = { 0x01, 0x01, 0x00, 0x40, 0x00, 0x00 };
-    te_send_file_cmd(init_cmd, sizeof(init_cmd));
-    vTaskDelay(pdMS_TO_TICKS(180));
-
-    /* 2. SET ACTIVE PROJECT on PROJECTS_NODE (2000) */
-    te_send_set_meta_active(2000, target_node);
-    vTaskDelay(pdMS_TO_TICKS(350));
-
-    /* 3. Activate Group A & Pattern 1 */
-    te_send_set_meta_active(group_root, group_a);
-    vTaskDelay(pdMS_TO_TICKS(120));
-    te_send_set_meta_active(group_a, (uint16_t)(group_a + 1U));
-
-    s_sysex_busy = false;
+    usb_midi_ep133_release_session();
     vTaskDelete(NULL);
 }
 
 esp_err_t usb_midi_ep133_open_project(uint8_t project_num)
 {
-    if (project_num < 1 || project_num > 9) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!usb_midi_is_connected()) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (s_sysex_busy) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    s_sysex_busy = true;
-    BaseType_t ok = xTaskCreate(ep133_switch_task, "ko2_sysex", 3072,
+    if (project_num < 1 || project_num > 9) return ESP_ERR_INVALID_ARG;
+    if (!usb_midi_is_connected()) return ESP_ERR_INVALID_STATE;
+    if (!usb_midi_ep133_acquire_session()) return ESP_ERR_INVALID_STATE;
+
+    BaseType_t ok = xTaskCreate(ep133_switch_task, "ko2_sysex", 4096,
                                 (void *)(uintptr_t)project_num, 4, NULL);
     if (ok != pdTRUE) {
-        s_sysex_busy = false;
+        usb_midi_ep133_release_session();
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

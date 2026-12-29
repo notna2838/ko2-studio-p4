@@ -1,6 +1,7 @@
 #include "app_registry.h"
 #include "ui_theme.h"
 #include "core/ko2_sequencer.h"
+#include "core/ko2_transfer.h"
 #include "core/sd_storage.h"
 #include "core/usb_midi_host.h"
 #include "core/wifi_manager.h"
@@ -105,12 +106,17 @@ static uint8_t s_new_slot = 5;
 static float s_new_bpm = 136.0f;
 static lv_obj_t *s_lbl_new_cfg = NULL;
 static lv_obj_t *s_lbl_hw_status = NULL;
+static lv_obj_t *s_lbl_bak_sel = NULL;
+static lv_obj_t *s_bar_xfer = NULL;
 static lv_obj_t *s_lbl_sample_pg = NULL;
 static lv_obj_t *s_sample_rows[SAMPLE_PAGE_SIZE];
 static sd_file_entry_t *s_sample_cache = NULL;
 static size_t s_sample_total = 0;
 static int s_sample_page = 0;
 static char s_sample_cat[24] = "Drums";
+static sd_file_entry_t *s_bak_cache = NULL;
+static size_t s_bak_total = 0;
+static int s_bak_idx = 0;
 
 /* Differential UI sync cache (prevents redundant LVGL invalidations) */
 static ko2_seq_snapshot_t s_prev_st;
@@ -189,7 +195,7 @@ static void clear_pane_ptrs(void)
     s_lbl_setlist_hdr = s_lbl_setlist_pg = s_lbl_song_hdr = NULL;
     s_xy_pad = s_xy_dot = s_lbl_xy = NULL;
     s_ed_page_btn = s_lbl_ed_status = s_lbl_eu_code = NULL;
-    s_lbl_new_cfg = s_lbl_hw_status = s_lbl_sample_pg = NULL;
+    s_lbl_new_cfg = s_lbl_hw_status = s_lbl_bak_sel = s_bar_xfer = s_lbl_sample_pg = NULL;
     s_ed_prev_playhead = -1;
     memset(s_song_btns, 0, sizeof(s_song_btns));
     memset(s_song_lbls, 0, sizeof(s_song_lbls));
@@ -507,10 +513,79 @@ static void on_hw_open_proj(lv_event_t *e)
     uint8_t p = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
     esp_err_t err = usb_midi_ep133_open_project(p);
     if (s_lbl_hw_status) {
-        char msg[80];
-        snprintf(msg, sizeof(msg), (err == ESP_OK) ? "Sent SysEx Open Project P0%u to KO2!" : "Connect EP-133 to USB-A first", p);
+        char msg[88];
+        snprintf(msg, sizeof(msg), (err == ESP_OK) ? "Switching EP-133 to Project P0%u (SysEx)..." : "EP-133 busy or disconnected", p);
         lv_label_set_text(s_lbl_hw_status, msg);
     }
+}
+
+static void refresh_backup_selector(void)
+{
+    if (!s_lbl_bak_sel) return;
+    if (s_bak_total == 0 || !s_bak_cache) {
+        lv_label_set_text(s_lbl_bak_sel, "No .pak in /KO2/backups");
+        return;
+    }
+    if (s_bak_idx < 0) s_bak_idx = (int)s_bak_total - 1;
+    if ((size_t)s_bak_idx >= s_bak_total) s_bak_idx = 0;
+    char b[84];
+    snprintf(b, sizeof(b), "[%d/%u] %.34s", s_bak_idx + 1, (unsigned)s_bak_total, s_bak_cache[s_bak_idx].name);
+    lv_label_set_text(s_lbl_bak_sel, b);
+}
+
+static void on_bak_cycle(lv_event_t *e)
+{
+    s_bak_idx += (int)(intptr_t)lv_event_get_user_data(e);
+    refresh_backup_selector();
+}
+
+static void on_send_active_song_ko2(lv_event_t *e)
+{
+    (void)e;
+    const ko2_song_t *song = ko2_seq_get_active_song();
+    if (!song) return;
+    char path[SD_PATH_MAX] = { 0 };
+    if (!song->is_builtin && song->source_path[0] == '/') {
+        snprintf(path, sizeof(path), "%s", song->source_path);
+    } else {
+        if (ko2_seq_save_active_song_to_sd(path, sizeof(path)) != ESP_OK) {
+            if (s_lbl_hw_status) lv_label_set_text(s_lbl_hw_status, "Failed saving song .ppak to SD");
+            return;
+        }
+    }
+    esp_err_t err = ko2_transfer_start_flash(path, s_new_slot, false);
+    if (s_lbl_hw_status && err != ESP_OK) {
+        lv_label_set_text(s_lbl_hw_status, "Connect EP-133 & wait for idle before sending");
+    }
+}
+
+static void on_flash_backup_ko2(lv_event_t *e)
+{
+    (void)e;
+    if (s_bak_total == 0 || !s_bak_cache) {
+        if (s_lbl_hw_status) lv_label_set_text(s_lbl_hw_status, "No .pak backup found on SD");
+        return;
+    }
+    esp_err_t err = ko2_transfer_start_flash(s_bak_cache[s_bak_idx].path, 0, true);
+    if (s_lbl_hw_status && err != ESP_OK) {
+        lv_label_set_text(s_lbl_hw_status, "Connect EP-133 & wait for idle before flashing");
+    }
+}
+
+static void on_backup_from_ko2(lv_event_t *e)
+{
+    (void)e;
+    esp_err_t err = ko2_transfer_start_backup();
+    if (s_lbl_hw_status && err != ESP_OK) {
+        lv_label_set_text(s_lbl_hw_status, "Connect EP-133 & mount SD before backup");
+    }
+}
+
+static void on_cancel_xfer(lv_event_t *e)
+{
+    (void)e;
+    ko2_transfer_cancel();
+    if (s_lbl_hw_status) lv_label_set_text(s_lbl_hw_status, "Cancelling transfer...");
 }
 
 static void refresh_sample_page(void)
@@ -794,6 +869,15 @@ static void ui_sync_timer_cb(lv_timer_t *t)
                 }
             }
             s_ed_prev_playhead = cur_col;
+        }
+    } else if (s_view == KO2_VIEW_NEW_HW) {
+        ko2_transfer_status_t xs = { 0 };
+        ko2_transfer_get_status(&xs);
+        if (s_bar_xfer) lv_bar_set_value(s_bar_xfer, xs.pct, LV_ANIM_OFF);
+        if (s_lbl_hw_status && (xs.active || xs.finished)) {
+            char xmsg[136];
+            snprintf(xmsg, sizeof(xmsg), "[%u%%] %s: %s", (unsigned)xs.pct, xs.phase, xs.detail);
+            lv_label_set_text(s_lbl_hw_status, xmsg);
         }
     }
 
@@ -1118,66 +1202,110 @@ static void build_new_hw_pane(lv_obj_t *pane)
     lv_obj_set_style_pad_all(left, 14, LV_PART_MAIN);
 
     lv_obj_t *h1 = lv_label_create(left);
-    lv_label_set_text(h1, "+ CREATE NEW KO2 SONG PROJECT");
+    lv_label_set_text(h1, "+ NEW SONG & TARGET SLOT (P1-P9)");
     lv_obj_set_pos(h1, 0, 0);
     lv_obj_set_style_text_color(h1, lv_color_hex(UI_ACCENT_VJ), LV_PART_MAIN);
-    lv_obj_set_style_text_font(h1, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(h1, &lv_font_montserrat_12, LV_PART_MAIN);
 
     s_lbl_new_cfg = lv_label_create(left);
-    lv_obj_set_pos(s_lbl_new_cfg, 0, 24);
+    lv_obj_set_pos(s_lbl_new_cfg, 0, 18);
     lv_obj_set_style_text_color(s_lbl_new_cfg, lv_color_hex(UI_COL_TEXT), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_new_cfg, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_new_cfg, &lv_font_montserrat_12, LV_PART_MAIN);
     refresh_new_cfg_lbl();
 
     static const char *ST_BTN[6] = { "BERLIN", "DETROIT", "ACID", "DUB", "BREAK", "BLANK" };
     for (int i = 0; i < 6; i++) {
-        lv_obj_t *b = make_btn(left, ST_BTN[i], 74, 34, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT,
+        lv_obj_t *b = make_btn(left, ST_BTN[i], 74, 28, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT,
                                &lv_font_montserrat_12, on_new_style, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-        lv_obj_set_pos(b, i * 79, 52);
+        lv_obj_set_pos(b, i * 79, 38);
     }
 
-    lv_obj_t *bm = make_btn(left, "BPM -4", 82, 34, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT, &lv_font_montserrat_12, on_new_bpm, LV_EVENT_CLICKED, (void *)(intptr_t)-4);
-    lv_obj_set_pos(bm, 0, 96);
-    lv_obj_t *bp = make_btn(left, "BPM +4", 82, 34, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT, &lv_font_montserrat_12, on_new_bpm, LV_EVENT_CLICKED, (void *)(intptr_t)4);
-    lv_obj_set_pos(bp, 88, 96);
-    lv_obj_t *bc = make_btn(left, "+ CREATE & EDIT SONG", 290, 38, UI_ACCENT_VJ, UI_ACCENT_VJ, UI_COL_TEXT, &lv_font_montserrat_14, on_create_new_song, LV_EVENT_CLICKED, NULL);
-    lv_obj_set_pos(bc, 184, 94);
-
-    lv_obj_t *h2 = lv_label_create(left);
-    lv_label_set_text(h2, "EP-133 HARDWARE SYSEX PROJECT SWITCH (P01-P09)");
-    lv_obj_set_pos(h2, 0, 154);
-    lv_obj_set_style_text_color(h2, lv_color_hex(UI_ACCENT_FUZZY), LV_PART_MAIN);
-    lv_obj_set_style_text_font(h2, &lv_font_montserrat_14, LV_PART_MAIN);
-
-    for (int p = 1; p <= 9; p++) {
-        char pn[8];
-        snprintf(pn, sizeof(pn), "P0%d", p);
-        lv_obj_t *b = make_btn(left, pn, 90, 44, UI_COL_SURFACE_ALT, UI_ACCENT_FUZZY, UI_COL_TEXT,
-                               &lv_font_montserrat_14, on_hw_open_proj, LV_EVENT_CLICKED, (void *)(uintptr_t)p);
-        lv_obj_set_pos(b, ((p - 1) % 5) * 95, 182 + ((p - 1) / 5) * 52);
-    }
-
-    lv_obj_t *h3 = lv_label_create(left);
-    lv_label_set_text(h3, "TARGET SLOT FOR NEW SONG:");
-    lv_obj_set_pos(h3, 0, 294);
-    lv_obj_set_style_text_color(h3, lv_color_hex(UI_COL_TEXT_MUTED), LV_PART_MAIN);
-    lv_obj_set_style_text_font(h3, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_t *bm = make_btn(left, "BPM -4", 70, 30, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT, &lv_font_montserrat_12, on_new_bpm, LV_EVENT_CLICKED, (void *)(intptr_t)-4);
+    lv_obj_set_pos(bm, 0, 72);
+    lv_obj_t *bp = make_btn(left, "BPM +4", 70, 30, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT, &lv_font_montserrat_12, on_new_bpm, LV_EVENT_CLICKED, (void *)(intptr_t)4);
+    lv_obj_set_pos(bp, 75, 72);
+    lv_obj_t *bc = make_btn(left, "+ CREATE SONG", 150, 30, UI_ACCENT_VJ, UI_ACCENT_VJ, UI_COL_TEXT, &lv_font_montserrat_12, on_create_new_song, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_pos(bc, 152, 72);
+    lv_obj_t *bsnd = make_btn(left, "SEND SONG -> KO2", 164, 30, UI_ACCENT_SETUP, UI_ACCENT_SETUP, UI_COL_BG, &lv_font_montserrat_12, on_send_active_song_ko2, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_pos(bsnd, 308, 72);
 
     for (int p = 1; p <= 9; p++) {
         char pn[6];
         snprintf(pn, sizeof(pn), "P%d", p);
-        lv_obj_t *b = make_btn(left, pn, 48, 32, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT,
+        lv_obj_t *b = make_btn(left, pn, 48, 28, UI_COL_SURFACE_ALT, UI_ACCENT_VJ, UI_COL_TEXT,
                                &lv_font_montserrat_12, on_new_slot, LV_EVENT_CLICKED, (void *)(uintptr_t)p);
-        lv_obj_set_pos(b, (p - 1) * 53, 314);
+        lv_obj_set_pos(b, (p - 1) * 53, 108);
     }
 
+    lv_obj_t *h2 = lv_label_create(left);
+    lv_label_set_text(h2, "SWITCH ACTIVE PROJECT ON EP-133 (SYSEX P01-P09)");
+    lv_obj_set_pos(h2, 0, 144);
+    lv_obj_set_style_text_color(h2, lv_color_hex(UI_ACCENT_FUZZY), LV_PART_MAIN);
+    lv_obj_set_style_text_font(h2, &lv_font_montserrat_12, LV_PART_MAIN);
+
+    for (int p = 1; p <= 9; p++) {
+        char pn[8];
+        snprintf(pn, sizeof(pn), "P0%d", p);
+        lv_obj_t *b = make_btn(left, pn, 90, 34, UI_COL_SURFACE_ALT, UI_ACCENT_FUZZY, UI_COL_TEXT,
+                               &lv_font_montserrat_14, on_hw_open_proj, LV_EVENT_CLICKED, (void *)(uintptr_t)p);
+        lv_obj_set_pos(b, ((p - 1) % 5) * 95, 164 + ((p - 1) / 5) * 40);
+    }
+
+    lv_obj_t *h3 = lv_label_create(left);
+    lv_label_set_text(h3, "KO2 HARDWARE FLASH & FULL BACKUP (USB-MIDI SYSEX)");
+    lv_obj_set_pos(h3, 0, 252);
+    lv_obj_set_style_text_color(h3, lv_color_hex(UI_ACCENT_PHOTO), LV_PART_MAIN);
+    lv_obj_set_style_text_font(h3, &lv_font_montserrat_12, LV_PART_MAIN);
+
+    /* Backup file selector row */
+    lv_obj_t *bpv = make_btn(left, LV_SYMBOL_PREV, 36, 30, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT,
+                             &lv_font_montserrat_12, on_bak_cycle, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
+    lv_obj_set_pos(bpv, 0, 272);
+    s_lbl_bak_sel = lv_label_create(left);
+    lv_obj_set_pos(s_lbl_bak_sel, 44, 279);
+    lv_obj_set_width(s_lbl_bak_sel, 386);
+    lv_label_set_long_mode(s_lbl_bak_sel, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_color(s_lbl_bak_sel, lv_color_hex(UI_COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_bak_sel, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_t *bnx = make_btn(left, LV_SYMBOL_NEXT, 36, 30, UI_COL_SURFACE_ALT, UI_COL_BORDER, UI_COL_TEXT,
+                             &lv_font_montserrat_12, on_bak_cycle, LV_EVENT_CLICKED, (void *)(intptr_t)1);
+    lv_obj_set_pos(bnx, 436, 272);
+
+    lv_obj_t *bfl = make_btn(left, LV_SYMBOL_UPLOAD " FLASH .PAK -> KO2", 180, 38, UI_ACCENT_VJ, UI_ACCENT_VJ, UI_COL_TEXT,
+                             &lv_font_montserrat_12, on_flash_backup_ko2, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_pos(bfl, 0, 310);
+    lv_obj_t *bbk = make_btn(left, LV_SYMBOL_DOWNLOAD " BACKUP KO2 -> SD", 186, 38, UI_COL_SURFACE_ALT, UI_ACCENT_SETUP, UI_ACCENT_SETUP,
+                             &lv_font_montserrat_12, on_backup_from_ko2, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_pos(bbk, 188, 310);
+    lv_obj_t *bcn = make_btn(left, "CANCEL", 90, 38, 0x3A1818, 0xD32F2F, 0xFF8A80,
+                             &lv_font_montserrat_12, on_cancel_xfer, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_pos(bcn, 382, 310);
+
+    s_bar_xfer = lv_bar_create(left);
+    lv_obj_set_pos(s_bar_xfer, 0, 360);
+    lv_obj_set_size(s_bar_xfer, 472, 14);
+    lv_bar_set_range(s_bar_xfer, 0, 100);
+    lv_obj_set_style_bg_color(s_bar_xfer, lv_color_hex(UI_COL_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_bar_xfer, lv_color_hex(UI_ACCENT_SETUP), LV_PART_INDICATOR);
+
     s_lbl_hw_status = lv_label_create(left);
-    lv_label_set_text(s_lbl_hw_status, "EP-133 OS 2.5.1 SysEx + EP-136 Sidekick Auto-Mapping active.");
+    lv_label_set_text(s_lbl_hw_status, "Ready: Switch P01-P09, Send Song, Flash .pak, or Backup KO2 to SD.");
     lv_label_set_long_mode(s_lbl_hw_status, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(s_lbl_hw_status, 470);
-    lv_obj_align(s_lbl_hw_status, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_set_width(s_lbl_hw_status, 472);
+    lv_obj_set_pos(s_lbl_hw_status, 0, 382);
     lv_obj_set_style_text_color(s_lbl_hw_status, lv_color_hex(UI_ACCENT_SETUP), LV_PART_MAIN);
     lv_obj_set_style_text_font(s_lbl_hw_status, &lv_font_montserrat_12, LV_PART_MAIN);
+
+    /* Load backup list from /KO2/backups */
+    if (!s_bak_cache) {
+        s_bak_cache = heap_caps_calloc(32, sizeof(sd_file_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    s_bak_total = 0;
+    if (s_bak_cache && sd_storage_is_mounted()) {
+        static const char *const bak_exts[] = { ".pak", ".ppak" };
+        s_bak_total = sd_storage_scan_dir(sd_storage_backups_dir(), bak_exts, 2, s_bak_cache, 32);
+    }
+    refresh_backup_selector();
 
     /* Right: Paginated Loops Sample Library Browser (/KO2/samples/) */
     lv_obj_t *right = make_card(pane, 520, 4, 496, 470);
@@ -1337,6 +1465,9 @@ static void ko2_live_close(void)
     free(s_sample_cache);
     s_sample_cache = NULL;
     s_sample_total = 0;
+    free(s_bak_cache);
+    s_bak_cache = NULL;
+    s_bak_total = 0;
 
     s_pane_host = NULL;
     s_btn_play = s_lbl_play = s_lbl_clock = s_bar_phrase = s_lbl_bpm = NULL;

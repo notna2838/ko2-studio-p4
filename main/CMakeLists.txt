@@ -10,6 +10,7 @@ idf_component_register(
         "core/inflate_raw.c"
         "core/pak_parser.c"
         "core/ko2_sequencer.c"
+        "core/ko2_transfer.c"
         "apps/app_ko2_live.c"
         "apps/app_vj_clips.c"
         "apps/app_file_explorer.c"

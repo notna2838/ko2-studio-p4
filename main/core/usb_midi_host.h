@@ -45,7 +45,24 @@ typedef struct {
     uint32_t last_activity_ms;
 } usb_midi_status_t;
 
+/* Teenage Engineering EP-133 OS 2.5.1 TE-FS node descriptor */
+#define EP133_NODE_SOUNDS          1000U
+#define EP133_NODE_PROJECTS        2000U
+#define EP133_NODE_FIRST_PROJECT   3000U
+#define EP133_NODES_PER_PROJECT    1000U
+#define EP133_FLAG_SOUND_FILE      0x05U
+#define EP133_FLAG_PROJECT_DIR     0x06U
+
+typedef struct {
+    uint16_t id;
+    uint8_t flags;
+    uint32_t size;
+    char name[40];
+} ep133_node_t;
+
 typedef void (*usb_midi_rx_cb_t)(const usb_midi_event_t *evt, void *user_ctx);
+typedef bool (*ep133_read_chunk_cb_t)(const uint8_t *chunk, size_t len, uint32_t offset, uint32_t total, void *ctx);
+typedef void (*ep133_prog_cb_t)(uint32_t done, uint32_t total, void *ctx);
 
 esp_err_t usb_midi_host_init(void);
 
@@ -68,9 +85,25 @@ esp_err_t usb_midi_send_sysex(const uint8_t *data, size_t len);
 /* Inject a synthetic MIDI event (e.g. from internal sequencer or test pads) so VJ Clips reacts too */
 void usb_midi_emit_internal_event(const usb_midi_event_t *evt);
 
+/* --- Bidirectional Teenage Engineering EP-133 OS 2.5.1 SysEx FILE API --- */
+bool usb_midi_ep133_is_busy(void);
+bool usb_midi_ep133_acquire_session(void);
+void usb_midi_ep133_release_session(void);
+
+esp_err_t usb_midi_ep133_init_session(uint32_t *out_chunk_size);
+esp_err_t usb_midi_ep133_list_nodes(uint16_t parent_node, ep133_node_t *out, size_t max_nodes, size_t *out_count, volatile bool *cancel_flag);
+esp_err_t usb_midi_ep133_get_meta(uint16_t node, char *json_out, size_t json_cap);
+esp_err_t usb_midi_ep133_set_meta(uint16_t node, const char *json_str);
+esp_err_t usb_midi_ep133_file_read(uint16_t fid, ep133_read_chunk_cb_t cb, void *ctx, uint32_t *out_size, volatile bool *cancel_flag);
+esp_err_t usb_midi_ep133_file_write(uint16_t fid, const uint8_t *data, size_t len,
+                                    uint16_t parent_id, const char *name, uint8_t flags,
+                                    ep133_prog_cb_t prog_cb, void *ctx, volatile bool *cancel_flag);
+esp_err_t usb_midi_ep133_file_delete(uint16_t fid);
+esp_err_t usb_midi_ep133_reload_project(uint8_t project_num, bool cycle);
+
 /**
  * Teenage Engineering EP-133 K.O. II OS 2.5.1 SysEx Project Switcher (1..9).
- * Non-blocking: schedules the 3-step SysEx sequence on a worker task.
+ * Non-blocking: schedules the verified bidirectional SysEx switch on a worker task.
  */
 esp_err_t usb_midi_ep133_open_project(uint8_t project_num);
 

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "cJSON.h"
@@ -151,7 +152,7 @@ static const char *WEB_STUDIO_HTML =
     ".dir{color:#FFB300;font-weight:600;cursor:pointer} #st{margin-top:8px;color:#00E676;font-family:monospace;font-size:12px}"
     "</style></head><body>"
     "<h1>KO2 STUDIO P4 // SD EXPLORER</h1>"
-    "<div class='sub'>Browse & upload to KO2, Pictures, Videos, Notes, and Music directly on the ESP32-P4 microSD.</div>"
+    "<div class='sub'>Browse & upload to KO2, Pictures, Videos, Notes, and Music. Windows File Explorer WebDAV: <code>http://&lt;ESP-IP&gt;/dav</code></div>"
     "<div class='card'><div class='row'>"
     "<button onclick=\"go('/')\">ROOT</button>"
     "<button class='pri' onclick=\"go('/KO2/packs')\">KO2 Packs</button>"
@@ -370,28 +371,404 @@ static esp_err_t http_sync_synology_post(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* -------------------- Embedded WebDAV Server (/dav -> Windows Explorer Z:\) -------------------- */
+
+static void url_encode_path(const char *in, char *out, size_t out_len)
+{
+    static const char HEX[] = "0123456789ABCDEF";
+    size_t j = 0;
+    for (size_t i = 0; in[i] != '\0' && j + 4 < out_len; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~') {
+            out[j++] = (char)c;
+        } else {
+            out[j++] = '%';
+            out[j++] = HEX[c >> 4];
+            out[j++] = HEX[c & 0x0F];
+        }
+    }
+    out[j] = '\0';
+}
+
+static void xml_escape(const char *in, char *out, size_t out_len)
+{
+    size_t j = 0;
+    for (size_t i = 0; in[i] != '\0' && j + 6 < out_len; i++) {
+        char c = in[i];
+        if (c == '&') { memcpy(&out[j], "&amp;", 5); j += 5; }
+        else if (c == '<') { memcpy(&out[j], "&lt;", 4); j += 4; }
+        else if (c == '>') { memcpy(&out[j], "&gt;", 4); j += 4; }
+        else if (c == '"') { memcpy(&out[j], "&quot;", 6); j += 6; }
+        else out[j++] = c;
+    }
+    out[j] = '\0';
+}
+
+static bool dav_uri_to_paths(const char *uri, char *out_rel, size_t rel_len, char *out_abs, size_t abs_len)
+{
+    if (!uri) return false;
+    const char *p = uri;
+    if (strncmp(p, "/dav", 4) == 0) p += 4;
+    char raw[256] = { 0 };
+    size_t i = 0;
+    while (p[i] != '\0' && p[i] != '?' && i + 1 < sizeof(raw)) { raw[i] = p[i]; i++; }
+    raw[i] = '\0';
+
+    char dec[256] = { 0 };
+    url_decode(dec, raw, sizeof(dec));
+    size_t dlen = strlen(dec);
+    while (dlen > 1 && dec[dlen - 1] == '/') dec[--dlen] = '\0';
+    if (dec[0] == '\0') snprintf(dec, sizeof(dec), "/");
+
+    snprintf(out_rel, rel_len, "%s", dec);
+    return resolve_sd_rel_path(dec, out_abs, abs_len);
+}
+
+static esp_err_t dav_options_handler(httpd_req_t *req)
+{
+    httpd_resp_set_hdr(req, "DAV", "1, 2");
+    httpd_resp_set_hdr(req, "MS-Author-Via", "DAV");
+    httpd_resp_set_hdr(req, "Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MOVE, LOCK, UNLOCK");
+    httpd_resp_set_status(req, "200 OK");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static void dav_send_prop_entry(httpd_req_t *req, const char *rel_path, const char *disp_name, bool is_dir, uint32_t size)
+{
+    char href_raw[320];
+    if (strcmp(rel_path, "/") == 0) {
+        snprintf(href_raw, sizeof(href_raw), "/dav/");
+    } else {
+        snprintf(href_raw, sizeof(href_raw), "/dav%s%s", rel_path, is_dir ? "/" : "");
+    }
+    char href_enc[440];
+    url_encode_path(href_raw, href_enc, sizeof(href_enc));
+    char dname_xml[192];
+    xml_escape(disp_name, dname_xml, sizeof(dname_xml));
+
+    char chunk[768];
+    int n = snprintf(chunk, sizeof(chunk),
+                     "<D:response><D:href>%s</D:href><D:propstat><D:prop>"
+                     "<D:displayname>%s</D:displayname>"
+                     "<D:resourcetype>%s</D:resourcetype>"
+                     "<D:getcontentlength>%u</D:getcontentlength>"
+                     "<D:getlastmodified>Tue, 29 Dec 2026 12:00:00 GMT</D:getlastmodified>"
+                     "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                     href_enc, dname_xml, is_dir ? "<D:collection/>" : "", (unsigned)(is_dir ? 0 : size));
+    if (n > 0) httpd_resp_send_chunk(req, chunk, (ssize_t)n);
+}
+
+static esp_err_t dav_propfind_handler(httpd_req_t *req)
+{
+    /* Drain optional XML request body */
+    if (req->content_len > 0) {
+        char drain[256];
+        size_t rem = req->content_len;
+        while (rem > 0) {
+            int r = httpd_req_recv(req, drain, rem > sizeof(drain) ? sizeof(drain) : rem);
+            if (r <= 0) break;
+            rem -= (size_t)r;
+        }
+    }
+
+    if (!sd_storage_is_mounted()) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD not mounted");
+        return ESP_FAIL;
+    }
+
+    char rel[256], abs_p[SD_PATH_MAX];
+    if (!dav_uri_to_paths(req->uri, rel, sizeof(rel), abs_p, sizeof(abs_p))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad path");
+        return ESP_FAIL;
+    }
+
+    bool is_root = (strcmp(rel, "/") == 0);
+    struct stat st = { 0 };
+    bool is_dir = is_root;
+    uint32_t fsize = 0;
+    if (!is_root) {
+        if (stat(abs_p, &st) != 0) {
+            httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Not found");
+            return ESP_FAIL;
+        }
+        is_dir = S_ISDIR(st.st_mode);
+        fsize = is_dir ? 0 : (uint32_t)st.st_size;
+    }
+
+    char depth_hdr[16] = "1";
+    httpd_req_get_hdr_value_str(req, "Depth", depth_hdr, sizeof(depth_hdr));
+    bool depth_zero = (depth_hdr[0] == '0');
+
+    httpd_resp_set_status(req, "207 Multi-Status");
+    httpd_resp_set_type(req, "application/xml; charset=utf-8");
+    httpd_resp_set_hdr(req, "DAV", "1, 2");
+
+    static const char *XML_HDR = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">";
+    httpd_resp_send_chunk(req, XML_HDR, HTTPD_RESP_USE_STRLEN);
+
+    const char *base_name = is_root ? "KO2_SD" : (strrchr(rel, '/') ? strrchr(rel, '/') + 1 : rel);
+    dav_send_prop_entry(req, rel, base_name, is_dir, fsize);
+
+    if (is_dir && !depth_zero) {
+        sd_file_entry_t *ents = heap_caps_calloc(256, sizeof(sd_file_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (ents) {
+            size_t n = sd_storage_list_dir(abs_p, ents, 256);
+            for (size_t i = 0; i < n; i++) {
+                char child_rel[320];
+                if (is_root) snprintf(child_rel, sizeof(child_rel), "/%s", ents[i].name);
+                else snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, ents[i].name);
+                dav_send_prop_entry(req, child_rel, ents[i].name, ents[i].is_dir, ents[i].size_bytes);
+            }
+            free(ents);
+        }
+    }
+
+    httpd_resp_send_chunk(req, "</D:multistatus>", HTTPD_RESP_USE_STRLEN);
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+static esp_err_t dav_get_head_handler(httpd_req_t *req)
+{
+    if (!sd_storage_is_mounted()) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD not mounted");
+        return ESP_FAIL;
+    }
+    char rel[256], abs_p[SD_PATH_MAX];
+    if (!dav_uri_to_paths(req->uri, rel, sizeof(rel), abs_p, sizeof(abs_p))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad path");
+        return ESP_FAIL;
+    }
+    struct stat st = { 0 };
+    if (stat(abs_p, &st) != 0) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Not found");
+        return ESP_FAIL;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        httpd_resp_set_type(req, "text/plain");
+        return httpd_resp_sendstr(req, "KO2 Studio P4 WebDAV Directory (mount in Windows Explorer via http://<IP>/dav)");
+    }
+
+    char clen[24];
+    snprintf(clen, sizeof(clen), "%u", (unsigned)st.st_size);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Length", clen);
+    if (req->method == HTTP_HEAD) {
+        return httpd_resp_send(req, NULL, 0);
+    }
+
+    FILE *f = fopen(abs_p, "rb");
+    if (!f) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Open failed");
+        return ESP_FAIL;
+    }
+    size_t bcap = 32768;
+    uint8_t *buf = heap_caps_malloc(bcap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { bcap = 4096; buf = malloc(bcap); }
+    if (!buf) { fclose(f); return ESP_FAIL; }
+
+    size_t n;
+    while ((n = fread(buf, 1, bcap, f)) > 0) {
+        if (httpd_resp_send_chunk(req, (const char *)buf, (ssize_t)n) != ESP_OK) {
+            free(buf);
+            fclose(f);
+            return ESP_FAIL;
+        }
+    }
+    free(buf);
+    fclose(f);
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+static esp_err_t dav_put_handler(httpd_req_t *req)
+{
+    if (!sd_storage_is_mounted()) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD not mounted");
+        return ESP_FAIL;
+    }
+    char rel[256], abs_p[SD_PATH_MAX];
+    if (!dav_uri_to_paths(req->uri, rel, sizeof(rel), abs_p, sizeof(abs_p)) || strcmp(rel, "/") == 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad path");
+        return ESP_FAIL;
+    }
+
+    char parent[SD_PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", abs_p);
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) { *slash = '\0'; sd_storage_mkdir_p(parent); }
+
+    FILE *f = fopen(abs_p, "wb");
+    if (!f) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Create failed");
+        return ESP_FAIL;
+    }
+    size_t bcap = 32768;
+    uint8_t *buf = heap_caps_malloc(bcap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { bcap = 4096; buf = malloc(bcap); }
+    if (!buf) { fclose(f); return ESP_FAIL; }
+
+    size_t rem = req->content_len;
+    bool ok = true;
+    while (rem > 0) {
+        int r = httpd_req_recv(req, (char *)buf, rem > bcap ? bcap : rem);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            ok = false; break;
+        }
+        if (fwrite(buf, 1, (size_t)r, f) != (size_t)r) { ok = false; break; }
+        rem -= (size_t)r;
+    }
+    free(buf);
+    fclose(f);
+
+    if (!ok) {
+        unlink(abs_p);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Write failed");
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "WebDAV PUT: %s (%u B)", rel, (unsigned)req->content_len);
+    httpd_resp_set_status(req, "201 Created");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t dav_mkcol_handler(httpd_req_t *req)
+{
+    char rel[256], abs_p[SD_PATH_MAX];
+    if (!sd_storage_is_mounted() || !dav_uri_to_paths(req->uri, rel, sizeof(rel), abs_p, sizeof(abs_p))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad path");
+        return ESP_FAIL;
+    }
+    sd_storage_mkdir_p(abs_p);
+    httpd_resp_set_status(req, "201 Created");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t dav_delete_handler(httpd_req_t *req)
+{
+    char rel[256], abs_p[SD_PATH_MAX];
+    if (!sd_storage_is_mounted() || !dav_uri_to_paths(req->uri, rel, sizeof(rel), abs_p, sizeof(abs_p)) || strcmp(rel, "/") == 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad path");
+        return ESP_FAIL;
+    }
+    sd_storage_delete(abs_p);
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t dav_move_handler(httpd_req_t *req)
+{
+    char src_rel[256], src_abs[SD_PATH_MAX];
+    if (!sd_storage_is_mounted() || !dav_uri_to_paths(req->uri, src_rel, sizeof(src_rel), src_abs, sizeof(src_abs))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad src");
+        return ESP_FAIL;
+    }
+    char dest_hdr[320] = { 0 };
+    if (httpd_req_get_hdr_value_str(req, "Destination", dest_hdr, sizeof(dest_hdr)) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing Destination");
+        return ESP_FAIL;
+    }
+    const char *dav_pos = strstr(dest_hdr, "/dav");
+    if (!dav_pos) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid Destination");
+        return ESP_FAIL;
+    }
+    char dst_rel[256], dst_abs[SD_PATH_MAX];
+    if (!dav_uri_to_paths(dav_pos, dst_rel, sizeof(dst_rel), dst_abs, sizeof(dst_abs))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad dst");
+        return ESP_FAIL;
+    }
+    if (rename(src_abs, dst_abs) != 0) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Rename failed");
+        return ESP_FAIL;
+    }
+    httpd_resp_set_status(req, "201 Created");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t dav_lock_handler(httpd_req_t *req)
+{
+    if (req->content_len > 0) {
+        char drain[256];
+        size_t rem = req->content_len;
+        while (rem > 0) {
+            int r = httpd_req_recv(req, drain, rem > sizeof(drain) ? sizeof(drain) : rem);
+            if (r <= 0) break;
+            rem -= (size_t)r;
+        }
+    }
+    static const char *LOCK_XML =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
+        "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>"
+        "<D:depth>0</D:depth><D:timeout>Second-600</D:timeout>"
+        "<D:locktoken><D:href>opaquelocktoken:ko2-studio-p4</D:href></D:locktoken>"
+        "</D:activelock></D:lockdiscovery></D:prop>";
+    httpd_resp_set_type(req, "application/xml; charset=utf-8");
+    httpd_resp_set_hdr(req, "Lock-Token", "<opaquelocktoken:ko2-studio-p4>");
+    return httpd_resp_send(req, LOCK_XML, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t dav_unlock_handler(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t dav_proppatch_handler(httpd_req_t *req)
+{
+    if (req->content_len > 0) {
+        char drain[256];
+        size_t rem = req->content_len;
+        while (rem > 0) {
+            int r = httpd_req_recv(req, drain, rem > sizeof(drain) ? sizeof(drain) : rem);
+            if (r <= 0) break;
+            rem -= (size_t)r;
+        }
+    }
+    httpd_resp_set_status(req, "207 Multi-Status");
+    httpd_resp_set_type(req, "application/xml; charset=utf-8");
+    return httpd_resp_sendstr(req,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">"
+        "<D:response><D:href>/dav/</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>");
+}
+
 static void start_http_server(void)
 {
     if (s_httpd != NULL) return;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 10;
-    cfg.stack_size = 8192;
-    cfg.recv_wait_timeout = 20;
-    cfg.send_wait_timeout = 20;
+    cfg.max_uri_handlers = 24;
+    cfg.stack_size = 10240;
+    cfg.recv_wait_timeout = 25;
+    cfg.send_wait_timeout = 25;
+    cfg.uri_match_fn = httpd_uri_match_wildcard;
     if (httpd_start(&s_httpd, &cfg) != ESP_OK) {
         ESP_LOGW(TAG, "Failed to start Web Studio HTTP server");
         return;
     }
 
-    static const httpd_uri_t u_root   = { .uri = "/",                 .method = HTTP_GET,    .handler = http_root_get };
-    static const httpd_uri_t u_ls     = { .uri = "/api/ls",           .method = HTTP_GET,    .handler = http_ls_get };
-    static const httpd_uri_t u_mkdir  = { .uri = "/api/mkdir",        .method = HTTP_POST,   .handler = http_mkdir_post };
-    static const httpd_uri_t u_up     = { .uri = "/api/upload",       .method = HTTP_POST,   .handler = http_upload_post };
-    static const httpd_uri_t u_del    = { .uri = "/api/file",         .method = HTTP_DELETE, .handler = http_file_delete };
-    static const httpd_uri_t u_sync   = { .uri = "/api/sync-synology",.method = HTTP_POST,   .handler = http_sync_synology_post };
-    static const httpd_uri_t u_fmt    = { .uri = "/api/format-sd",    .method = HTTP_POST,   .handler = http_format_sd_post };
+    static const httpd_uri_t u_root      = { .uri = "/",                  .method = HTTP_GET,       .handler = http_root_get };
+    static const httpd_uri_t u_root_opt  = { .uri = "/",                  .method = HTTP_OPTIONS,   .handler = dav_options_handler };
+    static const httpd_uri_t u_ls        = { .uri = "/api/ls",            .method = HTTP_GET,       .handler = http_ls_get };
+    static const httpd_uri_t u_mkdir     = { .uri = "/api/mkdir",         .method = HTTP_POST,      .handler = http_mkdir_post };
+    static const httpd_uri_t u_up        = { .uri = "/api/upload",        .method = HTTP_POST,      .handler = http_upload_post };
+    static const httpd_uri_t u_del       = { .uri = "/api/file",          .method = HTTP_DELETE,    .handler = http_file_delete };
+    static const httpd_uri_t u_sync      = { .uri = "/api/sync-synology", .method = HTTP_POST,      .handler = http_sync_synology_post };
+    static const httpd_uri_t u_fmt       = { .uri = "/api/format-sd",     .method = HTTP_POST,      .handler = http_format_sd_post };
+
+    /* WebDAV endpoints for native Windows File Explorer drive mapping (http://<IP>/dav) */
+    static const httpd_uri_t u_dav_opt   = { .uri = "/dav*", .method = HTTP_OPTIONS,   .handler = dav_options_handler };
+    static const httpd_uri_t u_dav_pf    = { .uri = "/dav*", .method = HTTP_PROPFIND,  .handler = dav_propfind_handler };
+    static const httpd_uri_t u_dav_pp    = { .uri = "/dav*", .method = HTTP_PROPPATCH, .handler = dav_proppatch_handler };
+    static const httpd_uri_t u_dav_get   = { .uri = "/dav*", .method = HTTP_GET,       .handler = dav_get_head_handler };
+    static const httpd_uri_t u_dav_head  = { .uri = "/dav*", .method = HTTP_HEAD,      .handler = dav_get_head_handler };
+    static const httpd_uri_t u_dav_put   = { .uri = "/dav*", .method = HTTP_PUT,       .handler = dav_put_handler };
+    static const httpd_uri_t u_dav_mkcol = { .uri = "/dav*", .method = HTTP_MKCOL,     .handler = dav_mkcol_handler };
+    static const httpd_uri_t u_dav_del   = { .uri = "/dav*", .method = HTTP_DELETE,    .handler = dav_delete_handler };
+    static const httpd_uri_t u_dav_move  = { .uri = "/dav*", .method = HTTP_MOVE,      .handler = dav_move_handler };
+    static const httpd_uri_t u_dav_lock  = { .uri = "/dav*", .method = HTTP_LOCK,      .handler = dav_lock_handler };
+    static const httpd_uri_t u_dav_unlk  = { .uri = "/dav*", .method = HTTP_UNLOCK,    .handler = dav_unlock_handler };
 
     httpd_register_uri_handler(s_httpd, &u_root);
+    httpd_register_uri_handler(s_httpd, &u_root_opt);
     httpd_register_uri_handler(s_httpd, &u_ls);
     httpd_register_uri_handler(s_httpd, &u_mkdir);
     httpd_register_uri_handler(s_httpd, &u_up);
@@ -399,10 +776,22 @@ static void start_http_server(void)
     httpd_register_uri_handler(s_httpd, &u_sync);
     httpd_register_uri_handler(s_httpd, &u_fmt);
 
+    httpd_register_uri_handler(s_httpd, &u_dav_opt);
+    httpd_register_uri_handler(s_httpd, &u_dav_pf);
+    httpd_register_uri_handler(s_httpd, &u_dav_pp);
+    httpd_register_uri_handler(s_httpd, &u_dav_get);
+    httpd_register_uri_handler(s_httpd, &u_dav_head);
+    httpd_register_uri_handler(s_httpd, &u_dav_put);
+    httpd_register_uri_handler(s_httpd, &u_dav_mkcol);
+    httpd_register_uri_handler(s_httpd, &u_dav_del);
+    httpd_register_uri_handler(s_httpd, &u_dav_move);
+    httpd_register_uri_handler(s_httpd, &u_dav_lock);
+    httpd_register_uri_handler(s_httpd, &u_dav_unlk);
+
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_status.http_running = true;
     xSemaphoreGive(s_mux);
-    ESP_LOGI(TAG, "LAN Web Studio running at http://%s/", s_status.ip_str);
+    ESP_LOGI(TAG, "LAN Web Studio (http://%s/) & WebDAV Drive (http://%s/dav) ready!", s_status.ip_str, s_status.ip_str);
 }
 
 /* -------------------- Synology KO2 // LIVE Pack Sync -------------------- */
