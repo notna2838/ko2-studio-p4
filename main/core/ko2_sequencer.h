@@ -41,6 +41,7 @@ typedef struct {
     bool sysex_auto_switch;
     bool send_midi_clock;
 
+    uint32_t setlist_gen;                /* increments when setlist reloads/changes */
     int active_song_idx;
     uint8_t active_section;              /* 1-based */
     uint8_t lane_section[KO2_GROUPS];    /* 1-based per lane */
@@ -76,7 +77,23 @@ void ko2_seq_set_active_song_slot(uint8_t project_slot);
 void ko2_seq_get_active_pack_label(char *out, size_t out_len);
 bool ko2_seq_is_playing(void);
 
+typedef struct {
+    char title[48];
+    char key[16];
+    char fx_name[16];
+    char source_path[128];
+    uint8_t project_num;
+    bool is_builtin;
+    float bpm;
+    uint8_t section_count;
+    char section_names[4][24];
+    bool pad_active[KO2_GROUPS][KO2_PADS_PER_GROUP];
+    char pad_names[KO2_GROUPS][KO2_PADS_PER_GROUP][16];
+} ko2_song_info_t;
+
 size_t ko2_seq_get_song_count(void);
+bool ko2_seq_get_song_info(size_t idx, ko2_song_info_t *out);
+bool ko2_seq_get_active_song_info(ko2_song_info_t *out);
 const ko2_song_t *ko2_seq_get_song(size_t idx);
 const ko2_song_t *ko2_seq_get_active_song(void);
 

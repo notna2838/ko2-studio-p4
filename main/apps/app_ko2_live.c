@@ -345,7 +345,8 @@ static void on_pad_press(lv_event_t *e)
 static void refresh_step_editor_ui(void)
 {
     if (!s_ed_cells[0][0]) return;
-    const ko2_song_t *song = ko2_seq_get_active_song();
+    ko2_song_info_t sinfo;
+    bool has_song = ko2_seq_get_active_song_info(&sinfo);
     for (int i = 0; i < 4; i++) {
         if (s_ed_sec_btns[i]) lv_obj_set_style_bg_color(s_ed_sec_btns[i], lv_color_hex((s_ed_sec == i + 1) ? UI_ACCENT_VJ : UI_COL_SURFACE_ALT), LV_PART_MAIN);
         if (s_ed_grp_btns[i]) lv_obj_set_style_bg_color(s_ed_grp_btns[i], lv_color_hex((s_ed_grp == i) ? LANE_COLORS[i] : UI_COL_SURFACE_ALT), LV_PART_MAIN);
@@ -358,7 +359,7 @@ static void refresh_step_editor_ui(void)
     for (int r = 0; r < 6; r++) {
         uint8_t pad = (uint8_t)((s_ed_page * 6) + r + 1);
         if (s_ed_row_lbls[r]) {
-            const char *nm = (song && song->pads[s_ed_grp][pad - 1].active) ? song->pads[s_ed_grp][pad - 1].name : "";
+            const char *nm = (has_song && sinfo.pad_active[s_ed_grp][pad - 1]) ? sinfo.pad_names[s_ed_grp][pad - 1] : "";
             char lb[32];
             snprintf(lb, sizeof(lb), "%s %s", ko2_pad_key_label(pad), nm);
             lv_label_set_text(s_ed_row_lbls[r], lb);
@@ -542,11 +543,11 @@ static void on_bak_cycle(lv_event_t *e)
 static void on_send_active_song_ko2(lv_event_t *e)
 {
     (void)e;
-    const ko2_song_t *song = ko2_seq_get_active_song();
-    if (!song) return;
+    ko2_song_info_t sinfo;
+    if (!ko2_seq_get_active_song_info(&sinfo)) return;
     char path[SD_PATH_MAX] = { 0 };
-    if (!song->is_builtin && song->source_path[0] == '/') {
-        snprintf(path, sizeof(path), "%s", song->source_path);
+    if (!sinfo.is_builtin && sinfo.source_path[0] == '/') {
+        snprintf(path, sizeof(path), "%s", sinfo.source_path);
     } else {
         if (ko2_seq_save_active_song_to_sd(path, sizeof(path)) != ESP_OK) {
             if (s_lbl_hw_status) lv_label_set_text(s_lbl_hw_status, "Failed saving song .ppak to SD");
@@ -694,12 +695,12 @@ static void refresh_setlist_page(void)
         if (!s_song_btns[i] || !s_song_lbls[i]) continue;
         size_t idx = start + (size_t)i;
         if (idx < cnt) {
-            const ko2_song_t *s = ko2_seq_get_song(idx);
+            ko2_song_info_t sinfo;
             lv_obj_remove_flag(s_song_btns[i], LV_OBJ_FLAG_HIDDEN);
-            if (s) {
+            if (ko2_seq_get_song_info(idx, &sinfo)) {
                 char buf[88];
                 snprintf(buf, sizeof(buf), "P0%u %.22s\n%s  %.0f BPM",
-                         (unsigned)s->project_num, s->title, s->key, s->bpm);
+                         (unsigned)sinfo.project_num, sinfo.title, sinfo.key, sinfo.bpm);
                 lv_label_set_text(s_song_lbls[i], buf);
             }
             bool act = ((int)idx == st.active_song_idx);
@@ -713,7 +714,8 @@ static void refresh_setlist_page(void)
 
 static void refresh_pad_labels(void)
 {
-    const ko2_song_t *song = ko2_seq_get_active_song();
+    ko2_song_info_t sinfo;
+    bool has_song = ko2_seq_get_active_song_info(&sinfo);
     for (int g = 0; g < KO2_GROUPS; g++) {
         if (s_btn_grp_tab[g]) {
             lv_obj_set_style_bg_color(s_btn_grp_tab[g], lv_color_hex((g == s_selected_pad_group) ? LANE_COLORS[g] : UI_COL_SURFACE_ALT), LV_PART_MAIN);
@@ -722,7 +724,7 @@ static void refresh_pad_labels(void)
     for (int p = 0; p < KO2_PADS_PER_GROUP; p++) {
         if (!s_pad_lbls[p]) continue;
         const char *k = ko2_pad_key_label((uint8_t)(p + 1));
-        const char *nm = (song && song->pads[s_selected_pad_group][p].active) ? song->pads[s_selected_pad_group][p].name : "";
+        const char *nm = (has_song && sinfo.pad_active[s_selected_pad_group][p]) ? sinfo.pad_names[s_selected_pad_group][p] : "";
         char buf[36];
         snprintf(buf, sizeof(buf), "%s\n%s", k, nm);
         lv_label_set_text(s_pad_lbls[p], buf);
@@ -736,9 +738,13 @@ static void ui_sync_timer_cb(lv_timer_t *t)
     (void)t;
     ko2_seq_snapshot_t st = { 0 };
     ko2_seq_get_snapshot(&st);
-    const ko2_song_t *song = ko2_seq_get_active_song();
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000ULL);
     bool f = !s_prev_valid;
+    bool gen_changed = (!f && st.setlist_gen != s_prev_st.setlist_gen);
+    if (gen_changed) {
+        s_setlist_page = (st.active_song_idx >= 0) ? (st.active_song_idx / SETLIST_PAGE_SIZE) : 0;
+        f = true;
+    }
 
     if (f || st.is_playing != s_prev_st.is_playing) {
         if (s_btn_play && s_lbl_play) {
@@ -779,16 +785,22 @@ static void ui_sync_timer_cb(lv_timer_t *t)
     }
 
     if (s_view == KO2_VIEW_PERFORM) {
+        if (gen_changed) {
+            refresh_setlist_page();
+            refresh_pad_labels();
+        }
         if (f || st.active_song_idx != s_prev_st.active_song_idx) {
-            if (s_lbl_song_hdr && song) {
+            ko2_song_info_t sinfo;
+            bool has_song = ko2_seq_get_active_song_info(&sinfo);
+            if (s_lbl_song_hdr && has_song) {
                 char hbuf[80];
-                snprintf(hbuf, sizeof(hbuf), "P0%u  %.26s  |  %s  |  FX:%s", song->project_num, song->title, song->key, song->fx_name);
+                snprintf(hbuf, sizeof(hbuf), "P0%u  %.26s  |  %s  |  FX:%s", sinfo.project_num, sinfo.title, sinfo.key, sinfo.fx_name);
                 lv_label_set_text(s_lbl_song_hdr, hbuf);
             }
             for (int si = 0; si < 4; si++) {
-                if (s_sec_lbls[si] && song && si < song->section_count) {
+                if (s_sec_lbls[si] && has_song && si < sinfo.section_count) {
                     char sn[28];
-                    snprintf(sn, sizeof(sn), "S%d\n%s", si + 1, song->sections[si].name);
+                    snprintf(sn, sizeof(sn), "S%d\n%s", si + 1, sinfo.section_names[si]);
                     lv_label_set_text(s_sec_lbls[si], sn);
                 }
             }

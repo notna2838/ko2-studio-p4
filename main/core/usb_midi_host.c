@@ -61,16 +61,20 @@ static SemaphoreHandle_t s_cb_mux = NULL;
 static QueueHandle_t s_tx_queue = NULL;
 static rx_cb_slot_t s_rx_cbs[MAX_RX_CALLBACKS];
 
-/* Bidirectional TE-FS SysEx request/response synchronization */
-static SemaphoreHandle_t s_sysex_sess_mux = NULL;
+/* Bidirectional TE-FS SysEx request/response synchronization
+ * IMPORTANT: s_sysex_sess_sem MUST be a Binary Semaphore (NOT a Mutex!),
+ * because LVGL acquires the session and a worker task (ko2_sysex / ko2_flash / ko2_backup)
+ * releases it. Giving a FreeRTOS Mutex from another task triggers configASSERT -> PANIC!
+ */
+static SemaphoreHandle_t s_sysex_sess_sem = NULL;
 static SemaphoreHandle_t s_sysex_resp_sem = NULL;
+static portMUX_TYPE s_sysex_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_sysex_busy = false;
 static volatile uint8_t s_pending_proj_switch = 0;
 static volatile bool s_sysex_waiting = false;
 static volatile uint16_t s_sysex_wait_req_id = 0;
 static volatile int s_sysex_resp_status = -1;
-static uint8_t *s_sysex_resp_buf = NULL;
-static size_t s_sysex_resp_cap = 0;
+static uint8_t s_sysex_rx_staging[512];
 static volatile size_t s_sysex_resp_len = 0;
 static uint16_t s_sysex_req_id = 0x300;
 
@@ -193,32 +197,39 @@ static void handle_complete_sysex(const uint8_t *frame, size_t len)
         size_t cp = (blen > 5) ? ((blen - 5 < sizeof(msg) - 1) ? (blen - 5) : (sizeof(msg) - 1)) : 0;
         if (cp > 0) memcpy(msg, &body[5], cp);
         ESP_LOGW(TAG, "EP-133 debug frame: %s", msg);
+        bool wake = false;
+        portENTER_CRITICAL(&s_sysex_lock);
         if (s_sysex_waiting) {
             s_sysex_waiting = false;
             s_sysex_resp_status = -2;
             s_sysex_resp_len = 0;
-            if (s_sysex_resp_sem) xSemaphoreGive(s_sysex_resp_sem);
+            wake = true;
         }
+        portEXIT_CRITICAL(&s_sysex_lock);
+        if (wake && s_sysex_resp_sem) xSemaphoreGive(s_sysex_resp_sem);
         return;
     }
 
-    if (!s_sysex_waiting) return;
     if (blen < 9 || body[4] != 0x40 || body[7] != 0x05) return;
 
-    uint16_t expected_id = s_sysex_wait_req_id & 0x0FFFU;
-    if (body[5] != (uint8_t)(0x20U | (expected_id >> 7)) || body[6] != (uint8_t)(expected_id & 0x7FU)) {
-        return;
+    bool matched = false;
+    portENTER_CRITICAL(&s_sysex_lock);
+    if (s_sysex_waiting) {
+        uint16_t expected_id = s_sysex_wait_req_id & 0x0FFFU;
+        if (body[5] == (uint8_t)(0x20U | (expected_id >> 7)) && body[6] == (uint8_t)(expected_id & 0x7FU)) {
+            uint8_t status = body[8];
+            size_t ulen = 0;
+            if (blen > 9) {
+                ulen = te_unpack7(&body[9], blen - 9, s_sysex_rx_staging, sizeof(s_sysex_rx_staging));
+            }
+            s_sysex_resp_status = (int)status;
+            s_sysex_resp_len = ulen;
+            s_sysex_waiting = false;
+            matched = true;
+        }
     }
-
-    uint8_t status = body[8];
-    size_t ulen = 0;
-    if (s_sysex_resp_buf && s_sysex_resp_cap > 0 && blen > 9) {
-        ulen = te_unpack7(&body[9], blen - 9, s_sysex_resp_buf, s_sysex_resp_cap);
-    }
-    s_sysex_resp_status = (int)status;
-    s_sysex_resp_len = ulen;
-    s_sysex_waiting = false;
-    if (s_sysex_resp_sem) xSemaphoreGive(s_sysex_resp_sem);
+    portEXIT_CRITICAL(&s_sysex_lock);
+    if (matched && s_sysex_resp_sem) xSemaphoreGive(s_sysex_resp_sem);
 }
 
 static void feed_sysex_bytes(midi_dev_t *dev, const uint8_t *bytes, size_t count, bool is_end)
@@ -572,12 +583,14 @@ esp_err_t usb_midi_host_init(void)
 
     s_dev_mux = xSemaphoreCreateMutex();
     s_cb_mux = xSemaphoreCreateMutex();
-    s_sysex_sess_mux = xSemaphoreCreateMutex();
+    s_sysex_sess_sem = xSemaphoreCreateBinary();
     s_sysex_resp_sem = xSemaphoreCreateBinary();
     s_tx_queue = xQueueCreate(TX_QUEUE_LEN, sizeof(tx_pkt_t));
-    if (!s_dev_mux || !s_cb_mux || !s_sysex_sess_mux || !s_sysex_resp_sem || !s_tx_queue) {
+    if (!s_dev_mux || !s_cb_mux || !s_sysex_sess_sem || !s_sysex_resp_sem || !s_tx_queue) {
         return ESP_ERR_NO_MEM;
     }
+    /* Binary semaphore starts empty; make the single SysEx session token available */
+    xSemaphoreGive(s_sysex_sess_sem);
 
     const usb_host_config_t host_cfg = {
         .skip_phy_setup = false,
@@ -742,8 +755,8 @@ bool usb_midi_ep133_is_busy(void) { return s_sysex_busy; }
 
 bool usb_midi_ep133_acquire_session(void)
 {
-    if (!s_sysex_sess_mux) return false;
-    if (xSemaphoreTake(s_sysex_sess_mux, 0) != pdTRUE) return false;
+    if (!s_sysex_sess_sem) return false;
+    if (xSemaphoreTake(s_sysex_sess_sem, 0) != pdTRUE) return false;
     s_sysex_busy = true;
     return true;
 }
@@ -751,7 +764,7 @@ bool usb_midi_ep133_acquire_session(void)
 void usb_midi_ep133_release_session(void)
 {
     s_sysex_busy = false;
-    if (s_sysex_sess_mux) xSemaphoreGive(s_sysex_sess_mux);
+    if (s_sysex_sess_sem) xSemaphoreGive(s_sysex_sess_sem);
 }
 
 static esp_err_t te_file_request(const uint8_t *payload, size_t payload_len,
@@ -779,31 +792,47 @@ static esp_err_t te_file_request(const uint8_t *payload, size_t payload_len,
     pos += te_pack7(payload, payload_len, &frame[pos], 768 - pos - 1);
     frame[pos++] = 0xF7;
 
-    /* Drain stale semaphore */
+    /* Drain stale semaphore and arm staging receiver under critical section */
     xSemaphoreTake(s_sysex_resp_sem, 0);
-    s_sysex_resp_buf = resp_out;
-    s_sysex_resp_cap = resp_cap;
+    portENTER_CRITICAL(&s_sysex_lock);
     s_sysex_resp_len = 0;
     s_sysex_resp_status = -1;
     s_sysex_wait_req_id = req_id;
     s_sysex_waiting = true;
+    portEXIT_CRITICAL(&s_sysex_lock);
 
     esp_err_t err = usb_midi_send_sysex(frame, pos);
     free(frame);
     if (err != ESP_OK) {
+        portENTER_CRITICAL(&s_sysex_lock);
         s_sysex_waiting = false;
+        portEXIT_CRITICAL(&s_sysex_lock);
         return err;
     }
 
     if (xSemaphoreTake(s_sysex_resp_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        portENTER_CRITICAL(&s_sysex_lock);
         s_sysex_waiting = false;
+        portEXIT_CRITICAL(&s_sysex_lock);
         ESP_LOGW(TAG, "EP-133 SysEx req 0x%03X timed out (%u ms)", req_id, (unsigned)timeout_ms);
         return ESP_ERR_TIMEOUT;
     }
 
-    if (resp_len) *resp_len = s_sysex_resp_len;
-    if (s_sysex_resp_status != 0) {
-        ESP_LOGW(TAG, "EP-133 SysEx req 0x%03X rejected (status=%d)", req_id, s_sysex_resp_status);
+    size_t rlen = 0;
+    int rstatus = -1;
+    portENTER_CRITICAL(&s_sysex_lock);
+    rlen = s_sysex_resp_len;
+    rstatus = s_sysex_resp_status;
+    if (resp_out && resp_cap > 0 && rlen > 0) {
+        size_t cp = (rlen <= resp_cap) ? rlen : resp_cap;
+        memcpy(resp_out, s_sysex_rx_staging, cp);
+        rlen = cp;
+    }
+    portEXIT_CRITICAL(&s_sysex_lock);
+
+    if (resp_len) *resp_len = rlen;
+    if (rstatus != 0) {
+        ESP_LOGW(TAG, "EP-133 SysEx req 0x%03X rejected (status=%d)", req_id, rstatus);
         return ESP_FAIL;
     }
     return ESP_OK;
@@ -1067,9 +1096,10 @@ esp_err_t usb_midi_ep133_reload_project(uint8_t project_num, bool cycle)
 
     char jbuf[40];
     if (cycle) {
-        ep133_node_t projs[12];
+        ep133_node_t *projs = (ep133_node_t *)heap_caps_calloc(12, sizeof(ep133_node_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!projs) projs = calloc(12, sizeof(ep133_node_t));
         size_t pcnt = 0;
-        if (usb_midi_ep133_list_nodes(EP133_NODE_PROJECTS, projs, 12, &pcnt, NULL) == ESP_OK) {
+        if (projs && usb_midi_ep133_list_nodes(EP133_NODE_PROJECTS, projs, 12, &pcnt, NULL) == ESP_OK) {
             for (size_t i = 0; i < pcnt; i++) {
                 if (projs[i].id != target_node && projs[i].id >= EP133_NODE_FIRST_PROJECT) {
                     snprintf(jbuf, sizeof(jbuf), "{\"active\":%u}", (unsigned)projs[i].id);
@@ -1079,6 +1109,7 @@ esp_err_t usb_midi_ep133_reload_project(uint8_t project_num, bool cycle)
                 }
             }
         }
+        free(projs);
     }
 
     snprintf(jbuf, sizeof(jbuf), "{\"active\":%u}", (unsigned)target_node);
@@ -1099,26 +1130,37 @@ static void ep133_switch_task(void *arg)
 {
     uint8_t project_num = (uint8_t)(uintptr_t)arg;
 
-    while (project_num >= 1 && project_num <= 9) {
-        s_pending_proj_switch = 0;
-        uint16_t target_node = (uint16_t)(EP133_NODE_FIRST_PROJECT + (uint16_t)(project_num - 1U) * EP133_NODES_PER_PROJECT);
-        ESP_LOGI(TAG, "EP-133 bidirectional SysEx switch -> Project P0%u (node %u)", project_num, target_node);
-        esp_err_t err = usb_midi_ep133_reload_project(project_num, false);
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "EP-133 ACKed switch to Project P0%u!", project_num);
-        } else {
-            ESP_LOGW(TAG, "EP-133 SysEx switch to P0%u failed: %s", project_num, esp_err_to_name(err));
+    for (;;) {
+        while (project_num >= 1 && project_num <= 9) {
+            s_pending_proj_switch = 0;
+            uint16_t target_node = (uint16_t)(EP133_NODE_FIRST_PROJECT + (uint16_t)(project_num - 1U) * EP133_NODES_PER_PROJECT);
+            ESP_LOGI(TAG, "EP-133 bidirectional SysEx switch -> Project P0%u (node %u)", project_num, target_node);
+            esp_err_t err = usb_midi_ep133_reload_project(project_num, false);
+            if (err == ESP_OK) {
+                ESP_LOGI(TAG, "EP-133 ACKed switch to Project P0%u!", project_num);
+            } else {
+                ESP_LOGW(TAG, "EP-133 SysEx switch to P0%u failed: %s", project_num, esp_err_to_name(err));
+            }
+            /* If user tapped another song while switching, immediately honor the latest selection! */
+            uint8_t next = s_pending_proj_switch;
+            if (next >= 1 && next <= 9 && next != project_num) {
+                project_num = next;
+            } else {
+                break;
+            }
         }
-        /* If user tapped another song while switching, immediately honor the latest selection! */
-        uint8_t next = s_pending_proj_switch;
-        if (next >= 1 && next <= 9 && next != project_num) {
-            project_num = next;
-        } else {
-            break;
+
+        usb_midi_ep133_release_session();
+
+        /* Catch any tap that landed right in the handoff window */
+        uint8_t late = s_pending_proj_switch;
+        if (late >= 1 && late <= 9 && usb_midi_is_connected() && usb_midi_ep133_acquire_session()) {
+            project_num = late;
+            continue;
         }
+        break;
     }
 
-    usb_midi_ep133_release_session();
     vTaskDelete(NULL);
 }
 
@@ -1132,7 +1174,7 @@ esp_err_t usb_midi_ep133_open_project(uint8_t project_num)
         return ESP_OK;
     }
 
-    BaseType_t ok = xTaskCreate(ep133_switch_task, "ko2_sysex", 4096,
+    BaseType_t ok = xTaskCreate(ep133_switch_task, "ko2_sysex", 6144,
                                 (void *)(uintptr_t)project_num, 4, NULL);
     if (ok != pdTRUE) {
         usb_midi_ep133_release_session();

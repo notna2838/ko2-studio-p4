@@ -367,6 +367,7 @@ void ko2_seq_rescan_setlist(void)
     }
     snprintf(s_active_pack_label, sizeof(s_active_pack_label), "ALL SD");
     ko2_setlist_load_all(&s_setlist);
+    s_st.setlist_gen++;
     s_st.active_song_idx = (s_setlist.count > 0) ? 0 : -1;
     s_has_orig_a = false;
     if (s_st.active_song_idx >= 0) {
@@ -382,10 +383,6 @@ void ko2_seq_rescan_setlist(void)
         }
         s_st.queued_section = 0;
         s_st.active_morph = KO2_MORPH_ORIGINAL;
-        if (s_orig_group_a) {
-            memcpy(s_orig_group_a, song->patterns[0], KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
-            s_has_orig_a = true;
-        }
     }
     xSemaphoreGive(s_mux);
     ESP_LOGI(TAG, "Setlist loaded: %u song(s)", (unsigned)s_setlist.count);
@@ -408,6 +405,7 @@ size_t ko2_seq_load_pak_file(const char *pak_path)
     char *dot = strrchr(s_active_pack_label, '.');
     if (dot) *dot = '\0';
 
+    s_st.setlist_gen++;
     s_st.active_song_idx = (s_setlist.count > 0) ? 0 : -1;
     s_has_orig_a = false;
     if (s_st.active_song_idx >= 0) {
@@ -423,10 +421,6 @@ size_t ko2_seq_load_pak_file(const char *pak_path)
         }
         s_st.queued_section = 0;
         s_st.active_morph = KO2_MORPH_ORIGINAL;
-        if (s_orig_group_a) {
-            memcpy(s_orig_group_a, song->patterns[0], KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
-            s_has_orig_a = true;
-        }
     }
     size_t loaded = s_setlist.count;
     xSemaphoreGive(s_mux);
@@ -439,7 +433,10 @@ void ko2_seq_set_active_song_slot(uint8_t project_slot)
     if (project_slot < 1 || project_slot > 9) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     ko2_song_t *song = active_song_locked();
-    if (song) song->project_num = project_slot;
+    if (song) {
+        song->project_num = project_slot;
+        s_st.setlist_gen++;
+    }
     xSemaphoreGive(s_mux);
 }
 
@@ -453,7 +450,65 @@ void ko2_seq_get_active_pack_label(char *out, size_t out_len)
 
 bool ko2_seq_is_playing(void) { return s_st.is_playing; }
 
-size_t ko2_seq_get_song_count(void) { return s_setlist.count; }
+static void copy_song_info_locked(const ko2_song_t *s, ko2_song_info_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!s) return;
+    snprintf(out->title, sizeof(out->title), "%s", s->title);
+    snprintf(out->key, sizeof(out->key), "%s", s->key);
+    snprintf(out->fx_name, sizeof(out->fx_name), "%s", s->fx_name);
+    snprintf(out->source_path, sizeof(out->source_path), "%s", s->source_path);
+    out->project_num = s->project_num;
+    out->is_builtin = s->is_builtin;
+    out->bpm = s->bpm;
+    out->section_count = (s->section_count <= 4) ? s->section_count : 4;
+    for (int i = 0; i < out->section_count; i++) {
+        snprintf(out->section_names[i], sizeof(out->section_names[i]), "%s", s->sections[i].name);
+    }
+    for (int g = 0; g < KO2_GROUPS; g++) {
+        for (int p = 0; p < KO2_PADS_PER_GROUP; p++) {
+            out->pad_active[g][p] = s->pads[g][p].active;
+            snprintf(out->pad_names[g][p], sizeof(out->pad_names[g][p]), "%s", s->pads[g][p].name);
+        }
+    }
+}
+
+size_t ko2_seq_get_song_count(void)
+{
+    if (!s_mux) return 0;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    size_t c = s_setlist.count;
+    xSemaphoreGive(s_mux);
+    return c;
+}
+
+bool ko2_seq_get_song_info(size_t idx, ko2_song_info_t *out)
+{
+    if (!out || !s_mux) return false;
+    bool ok = false;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    if (idx < s_setlist.count && s_setlist.songs[idx]) {
+        copy_song_info_locked(s_setlist.songs[idx], out);
+        ok = true;
+    }
+    xSemaphoreGive(s_mux);
+    return ok;
+}
+
+bool ko2_seq_get_active_song_info(ko2_song_info_t *out)
+{
+    if (!out || !s_mux) return false;
+    bool ok = false;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    const ko2_song_t *s = active_song_locked();
+    if (s) {
+        copy_song_info_locked(s, out);
+        ok = true;
+    }
+    xSemaphoreGive(s_mux);
+    return ok;
+}
+
 const ko2_song_t *ko2_seq_get_song(size_t idx) { return (idx < s_setlist.count) ? s_setlist.songs[idx] : NULL; }
 const ko2_song_t *ko2_seq_get_active_song(void)
 {
@@ -466,9 +521,12 @@ void ko2_seq_select_song(int idx)
     uint8_t sysex_proj = 0;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     if (idx < 0 || (size_t)idx >= s_setlist.count) { xSemaphoreGive(s_mux); return; }
-    if (s_has_orig_a && s_orig_group_a && s_st.active_song_idx >= 0 && (size_t)s_st.active_song_idx < s_setlist.count) {
+    /* Restore original Group A only if the previous song was actually morphed (avoids 65 KB PSRAM copies!) */
+    if (s_has_orig_a && s_st.active_morph != KO2_MORPH_ORIGINAL && s_orig_group_a &&
+        s_st.active_song_idx >= 0 && (size_t)s_st.active_song_idx < s_setlist.count) {
         memcpy(s_setlist.songs[s_st.active_song_idx]->patterns[0], s_orig_group_a, KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
     }
+    s_has_orig_a = false;
 
     s_st.active_song_idx = idx;
     ko2_song_t *song = s_setlist.songs[idx];
@@ -485,10 +543,6 @@ void ko2_seq_select_song(int idx)
     s_st.active_morph = KO2_MORPH_ORIGINAL;
     s_song_order_pos = 0;
     s_tick = 0;
-    if (s_orig_group_a) {
-        memcpy(s_orig_group_a, song->patterns[0], KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
-        s_has_orig_a = true;
-    }
 
     if (s_st.is_playing) restart_timer_locked();
     if (s_st.sysex_auto_switch && song->project_num >= 1 && song->project_num <= 9) sysex_proj = song->project_num;
@@ -647,6 +701,12 @@ void ko2_seq_morph_genre(ko2_genre_morph_t genre)
         if (s_has_orig_a && s_orig_group_a) memcpy(song->patterns[0], s_orig_group_a, KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
         xSemaphoreGive(s_mux);
         return;
+    }
+
+    /* Lazily snapshot original Group A before first morph on this song */
+    if (!s_has_orig_a && s_orig_group_a) {
+        memcpy(s_orig_group_a, song->patterns[0], KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
+        s_has_orig_a = true;
     }
 
     for (int si = 0; si < song->section_count; si++) {
@@ -895,6 +955,7 @@ int ko2_seq_create_new_song(const char *title, float bpm, uint8_t proj_num, int 
     }
     int idx = (int)s_setlist.count;
     s_setlist.songs[s_setlist.count++] = s;
+    s_st.setlist_gen++;
     xSemaphoreGive(s_mux);
     ko2_seq_select_song(idx);
     return idx;
