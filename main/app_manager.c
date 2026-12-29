@@ -10,7 +10,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 
-#define APP_COUNT 8
+#define APP_COUNT 9
 
 static const app_desc_t *s_apps[APP_COUNT];
 static const app_desc_t *s_current_app = NULL;
@@ -224,10 +224,10 @@ static void render_home_grid(lv_obj_t *parent)
     lv_obj_set_layout(parent, LV_LAYOUT_FLEX);
     lv_obj_set_flex_flow(parent, LV_FLEX_FLOW_ROW_WRAP);
     lv_obj_set_flex_align(parent, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_hor(parent, 20, LV_PART_MAIN);
-    lv_obj_set_style_pad_ver(parent, 18, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(parent, 22, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(parent, 14, LV_PART_MAIN);
     lv_obj_set_style_pad_column(parent, 16, LV_PART_MAIN);
-    lv_obj_set_style_pad_row(parent, 16, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(parent, 14, LV_PART_MAIN);
 
     for (int i = 0; i < APP_COUNT; i++) {
         const app_desc_t *desc = s_apps[i];
@@ -235,13 +235,13 @@ static void render_home_grid(lv_obj_t *parent)
         lv_obj_t *card = lv_obj_create(parent);
         lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_size(card, 234, 240);
+        lv_obj_set_size(card, 316, 160);
         lv_obj_set_style_bg_color(card, lv_color_hex(UI_COL_SURFACE), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_border_color(card, lv_color_hex(UI_COL_BORDER), LV_PART_MAIN);
         lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
         lv_obj_set_style_radius(card, 16, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(card, 16, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(card, 14, LV_PART_MAIN);
 
         lv_obj_set_style_bg_color(card, lv_color_hex(UI_COL_SURFACE_ALT), LV_PART_MAIN | LV_STATE_PRESSED);
         lv_obj_set_style_border_color(card, lv_color_hex(desc->accent_hex), LV_PART_MAIN | LV_STATE_PRESSED);
@@ -250,7 +250,7 @@ static void render_home_grid(lv_obj_t *parent)
         /* Top accent bar */
         lv_obj_t *accent_bar = lv_obj_create(card);
         lv_obj_remove_flag(accent_bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_size(accent_bar, 48, 4);
+        lv_obj_set_size(accent_bar, 54, 4);
         lv_obj_set_pos(accent_bar, 0, 0);
         lv_obj_set_style_bg_color(accent_bar, lv_color_hex(desc->accent_hex), LV_PART_MAIN);
         lv_obj_set_style_border_width(accent_bar, 0, LV_PART_MAIN);
@@ -277,8 +277,8 @@ static void render_home_grid(lv_obj_t *parent)
         /* Icon box */
         lv_obj_t *icon_box = lv_obj_create(card);
         lv_obj_remove_flag(icon_box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_size(icon_box, 48, 48);
-        lv_obj_set_pos(icon_box, 0, 22);
+        lv_obj_set_size(icon_box, 44, 44);
+        lv_obj_set_pos(icon_box, 0, 18);
         lv_obj_set_style_bg_color(icon_box, lv_color_hex(UI_COL_SURFACE_ALT), LV_PART_MAIN);
         lv_obj_set_style_border_color(icon_box, lv_color_hex(desc->accent_hex), LV_PART_MAIN);
         lv_obj_set_style_border_width(icon_box, 1, LV_PART_MAIN);
@@ -287,13 +287,13 @@ static void render_home_grid(lv_obj_t *parent)
         lv_obj_t *lbl_icon = lv_label_create(icon_box);
         lv_label_set_text(lbl_icon, desc->icon_symbol);
         lv_obj_set_style_text_color(lbl_icon, lv_color_hex(desc->accent_hex), LV_PART_MAIN);
-        lv_obj_set_style_text_font(lbl_icon, &lv_font_montserrat_22, LV_PART_MAIN);
+        lv_obj_set_style_text_font(lbl_icon, &lv_font_montserrat_20, LV_PART_MAIN);
         lv_obj_center(lbl_icon);
 
-        /* Title */
+        /* Title beside Icon */
         lv_obj_t *lbl_title = lv_label_create(card);
         lv_label_set_text(lbl_title, desc->title);
-        lv_obj_set_pos(lbl_title, 0, 86);
+        lv_obj_set_pos(lbl_title, 56, 28);
         lv_obj_set_style_text_color(lbl_title, lv_color_hex(UI_COL_TEXT), LV_PART_MAIN);
         lv_obj_set_style_text_font(lbl_title, &lv_font_montserrat_18, LV_PART_MAIN);
 
@@ -301,8 +301,8 @@ static void render_home_grid(lv_obj_t *parent)
         lv_obj_t *lbl_sub = lv_label_create(card);
         lv_label_set_text(lbl_sub, desc->subtitle);
         lv_label_set_long_mode(lbl_sub, LV_LABEL_LONG_WRAP);
-        lv_obj_set_width(lbl_sub, 200);
-        lv_obj_set_pos(lbl_sub, 0, 116);
+        lv_obj_set_width(lbl_sub, 284);
+        lv_obj_set_pos(lbl_sub, 0, 72);
         lv_obj_set_style_text_color(lbl_sub, lv_color_hex(UI_COL_TEXT_MUTED), LV_PART_MAIN);
         lv_obj_set_style_text_font(lbl_sub, &lv_font_montserrat_12, LV_PART_MAIN);
 
@@ -479,6 +479,7 @@ void app_manager_init(void)
     s_apps[5] = app_photo_frame_desc();
     s_apps[6] = app_ai_art_desc();
     s_apps[7] = app_jellyfin_desc();
+    s_apps[8] = app_la_marzocco_desc();
 
     lv_obj_t *scr = lv_screen_active();
     lv_obj_clean(scr);

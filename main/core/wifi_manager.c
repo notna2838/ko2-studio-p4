@@ -29,8 +29,10 @@ static const char *TAG = "wifi_mgr";
 
 #define NVS_NS_WIFI        "ko2_wifi"
 #define NVS_NS_JELLYFIN    "ko2_jf"
+#define NVS_NS_LM          "ko2_lm"
 #define DEFAULT_SYNOLOGY   "http://192.168.178.193:8133"
 #define DEFAULT_JELLYFIN   "http://192.168.178.193:8096"
+#define DEFAULT_LM_URL     "http://192.168.178.193:8144"
 
 static SemaphoreHandle_t s_mux = NULL;
 static wifi_mgr_status_t s_status;
@@ -183,6 +185,13 @@ static const char *WEB_STUDIO_HTML =
     "<input id='jfusr' type='text' placeholder='Jellyfin User' style='width:120px'>"
     "<input id='jftok' type='password' placeholder='Jellyfin API Key / Token' style='min-width:190px'>"
     "<button class='sec' onclick='saveJf()'>SAVE JELLYFIN</button>"
+    "</div><div class='row' style='margin-top:8px'>"
+    "<select id='lmmode' style='background:#1F2533;color:#F3F5F9;border:1px solid #2A3244;border-radius:8px;padding:8px'>"
+    "<option value='0'>La Marzocco: NAS Bridge</option><option value='1'>La Marzocco: Home Assistant</option><option value='2'>La Marzocco: Demo</option></select>"
+    "<input id='lmurl' type='text' placeholder='http://192.168.178.193:8144' style='min-width:210px'>"
+    "<input id='lmpfx' type='text' placeholder='HA prefix (linea_micra)' style='width:140px'>"
+    "<input id='lmtok' type='password' placeholder='Token (HA / Bridge)' style='width:160px'>"
+    "<button class='warn' onclick='saveLm()'>SAVE LA MARZOCCO</button>"
     "</div><div id='st'>Ready.</div></div>"
     "<div class='card'><div class='row' style='justify-content:space-between'>"
     "<strong id='curpath'>/</strong><button onclick='upDir()'>.. UP</button></div>"
@@ -221,7 +230,9 @@ static const char *WEB_STUDIO_HTML =
     "async function saveKey(){ const k=document.getElementById('gkey').value.trim(); const r=await fetch('/api/ai-key',{method:'POST',body:k}); document.getElementById('st').textContent=await r.text(); document.getElementById('gkey').value=''; }"
     "async function saveJf(){ const body=JSON.stringify({url:document.getElementById('jfurl').value.trim(),user:document.getElementById('jfusr').value.trim(),token:document.getElementById('jftok').value.trim()}); const r=await fetch('/api/jellyfin-cfg',{method:'POST',headers:{'Content-Type':'application/json'},body}); document.getElementById('st').textContent=await r.text(); }"
     "async function loadJf(){ try{ const r=await fetch('/api/jellyfin-cfg'); const d=await r.json(); if(d.url) document.getElementById('jfurl').value=d.url; if(d.user) document.getElementById('jfusr').value=d.user; }catch(e){} }"
-    "go('/'); loadJf();"
+    "async function saveLm(){ const body=JSON.stringify({mode:+document.getElementById('lmmode').value,url:document.getElementById('lmurl').value.trim(),ha_prefix:document.getElementById('lmpfx').value.trim(),token:document.getElementById('lmtok').value.trim()}); const r=await fetch('/api/lm-cfg',{method:'POST',headers:{'Content-Type':'application/json'},body}); document.getElementById('st').textContent=await r.text(); }"
+    "async function loadLm(){ try{ const r=await fetch('/api/lm-cfg'); const d=await r.json(); document.getElementById('lmmode').value=d.mode||0; if(d.url) document.getElementById('lmurl').value=d.url; if(d.ha_prefix) document.getElementById('lmpfx').value=d.ha_prefix; }catch(e){} }"
+    "go('/'); loadJf(); loadLm();"
     "</script></body></html>";
 
 static esp_err_t http_root_get(httpd_req_t *req)
@@ -462,6 +473,66 @@ static esp_err_t http_jellyfin_cfg_post(httpd_req_t *req)
         return ESP_FAIL;
     }
     httpd_resp_sendstr(req, "Jellyfin settings saved! Open Jellyfin app on ESP32-P4.");
+    return ESP_OK;
+}
+
+static esp_err_t http_lm_cfg_get(httpd_req_t *req)
+{
+    lm_cfg_t cfg = { 0 };
+    wifi_manager_get_lm_cfg(&cfg);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "mode", cfg.mode);
+    cJSON_AddStringToObject(root, "url", cfg.url);
+    cJSON_AddStringToObject(root, "ha_prefix", cfg.ha_prefix);
+    cJSON_AddBoolToObject(root, "has_token", cfg.token[0] != '\0');
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send(req, json ? json : "{}", HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return err;
+}
+
+static esp_err_t http_lm_cfg_post(httpd_req_t *req)
+{
+    char body[640] = { 0 };
+    if (req->content_len <= 0 || req->content_len >= sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad JSON body");
+        return ESP_FAIL;
+    }
+    int r = httpd_req_recv(req, body, req->content_len);
+    if (r <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Read failed");
+        return ESP_FAIL;
+    }
+    body[r] = '\0';
+
+    cJSON *j = cJSON_Parse(body);
+    if (!j) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+    lm_cfg_t cfg = { 0 };
+    wifi_manager_get_lm_cfg(&cfg);
+    cJSON *jm = cJSON_GetObjectItem(j, "mode");
+    cJSON *ju = cJSON_GetObjectItem(j, "url");
+    cJSON *jp = cJSON_GetObjectItem(j, "ha_prefix");
+    cJSON *jt = cJSON_GetObjectItem(j, "token");
+    if (cJSON_IsNumber(jm) && jm->valueint >= 0 && jm->valueint <= 2) cfg.mode = (uint8_t)jm->valueint;
+    if (cJSON_IsString(ju) && ju->valuestring[0]) {
+        snprintf(cfg.url, sizeof(cfg.url), "%s", ju->valuestring);
+        size_t ul = strlen(cfg.url);
+        while (ul > 1 && cfg.url[ul - 1] == '/') cfg.url[--ul] = '\0';
+    }
+    if (cJSON_IsString(jp) && jp->valuestring[0]) snprintf(cfg.ha_prefix, sizeof(cfg.ha_prefix), "%s", jp->valuestring);
+    if (cJSON_IsString(jt) && jt->valuestring[0]) snprintf(cfg.token, sizeof(cfg.token), "%s", jt->valuestring);
+    cJSON_Delete(j);
+
+    if (wifi_manager_set_lm_cfg(&cfg) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS write failed");
+        return ESP_FAIL;
+    }
+    httpd_resp_sendstr(req, "La Marzocco settings saved! Open La Marzocco app on ESP32-P4.");
     return ESP_OK;
 }
 
@@ -829,7 +900,7 @@ static void start_http_server(void)
 {
     if (s_httpd != NULL) return;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 28;
+    cfg.max_uri_handlers = 32;
     cfg.stack_size = 10240;
     cfg.recv_wait_timeout = 25;
     cfg.send_wait_timeout = 25;
@@ -850,6 +921,8 @@ static void start_http_server(void)
     static const httpd_uri_t u_aikey     = { .uri = "/api/ai-key",        .method = HTTP_POST,      .handler = http_ai_key_post };
     static const httpd_uri_t u_jf_get    = { .uri = "/api/jellyfin-cfg",  .method = HTTP_GET,       .handler = http_jellyfin_cfg_get };
     static const httpd_uri_t u_jf_post   = { .uri = "/api/jellyfin-cfg",  .method = HTTP_POST,      .handler = http_jellyfin_cfg_post };
+    static const httpd_uri_t u_lm_get    = { .uri = "/api/lm-cfg",        .method = HTTP_GET,       .handler = http_lm_cfg_get };
+    static const httpd_uri_t u_lm_post   = { .uri = "/api/lm-cfg",        .method = HTTP_POST,      .handler = http_lm_cfg_post };
 
     /* WebDAV endpoints for native Windows File Explorer drive mapping (http://<IP>/dav) */
     static const httpd_uri_t u_dav_opt   = { .uri = "/dav*", .method = HTTP_OPTIONS,   .handler = dav_options_handler };
@@ -875,6 +948,8 @@ static void start_http_server(void)
     httpd_register_uri_handler(s_httpd, &u_aikey);
     httpd_register_uri_handler(s_httpd, &u_jf_get);
     httpd_register_uri_handler(s_httpd, &u_jf_post);
+    httpd_register_uri_handler(s_httpd, &u_lm_get);
+    httpd_register_uri_handler(s_httpd, &u_lm_post);
 
     httpd_register_uri_handler(s_httpd, &u_dav_opt);
     httpd_register_uri_handler(s_httpd, &u_dav_pf);
@@ -1273,6 +1348,46 @@ esp_err_t wifi_manager_set_jellyfin_cfg(const jellyfin_cfg_t *cfg)
     nvs_set_str(h, "user", cfg->user);
     nvs_set_str(h, "token", cfg->token);
     nvs_set_str(h, "uid", cfg->user_id);
+    err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+void wifi_manager_get_lm_cfg(lm_cfg_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->mode = 0;
+    snprintf(out->url, sizeof(out->url), "%s", DEFAULT_LM_URL);
+    snprintf(out->ha_prefix, sizeof(out->ha_prefix), "linea_micra");
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_LM, NVS_READONLY, &h) == ESP_OK) {
+        uint8_t m = 0;
+        if (nvs_get_u8(h, "mode", &m) == ESP_OK && m <= 2) out->mode = m;
+        size_t l = sizeof(out->url);
+        if (nvs_get_str(h, "url", out->url, &l) != ESP_OK || !out->url[0]) {
+            snprintf(out->url, sizeof(out->url), "%s", DEFAULT_LM_URL);
+        }
+        l = sizeof(out->token);     nvs_get_str(h, "token", out->token, &l);
+        l = sizeof(out->ha_prefix);
+        if (nvs_get_str(h, "ha_pfx", out->ha_prefix, &l) != ESP_OK || !out->ha_prefix[0]) {
+            snprintf(out->ha_prefix, sizeof(out->ha_prefix), "linea_micra");
+        }
+        nvs_close(h);
+    }
+}
+
+esp_err_t wifi_manager_set_lm_cfg(const lm_cfg_t *cfg)
+{
+    if (!cfg) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS_LM, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    nvs_set_u8(h, "mode", cfg->mode);
+    nvs_set_str(h, "url", cfg->url);
+    nvs_set_str(h, "token", cfg->token);
+    nvs_set_str(h, "ha_pfx", cfg->ha_prefix);
     err = nvs_commit(h);
     nvs_close(h);
     return err;

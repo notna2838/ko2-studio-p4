@@ -57,6 +57,16 @@ typedef struct {
 void wifi_manager_get_jellyfin_cfg(jellyfin_cfg_t *out);
 esp_err_t wifi_manager_set_jellyfin_cfg(const jellyfin_cfg_t *cfg);
 
+typedef struct {
+    uint8_t mode;          /* 0 = NAS Bridge, 1 = Home Assistant, 2 = Local Demo */
+    char url[128];         /* e.g. http://192.168.178.193:8144 or :8123 */
+    char token[192];       /* Optional NAS token or Home Assistant Long-Lived Token */
+    char ha_prefix[48];    /* e.g. linea_micra or linea_mini */
+} lm_cfg_t;
+
+void wifi_manager_get_lm_cfg(lm_cfg_t *out);
+esp_err_t wifi_manager_set_lm_cfg(const lm_cfg_t *cfg);
+
 #ifdef __cplusplus
 }
 #endif

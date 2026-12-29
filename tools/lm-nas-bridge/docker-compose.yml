@@ -1,0 +1,13 @@
+services:
+  lm-bridge:
+    build: .
+    container_name: ko2-lamarzocco-bridge
+    restart: unless-stopped
+    ports:
+      - "8144:8144"
+    environment:
+      - LM_EMAIL=${LM_EMAIL}
+      - LM_PASSWORD=${LM_PASSWORD}
+      - LM_SERIAL=${LM_SERIAL:-}
+      - BRIDGE_TOKEN=${BRIDGE_TOKEN:-}
+      - PORT=8144

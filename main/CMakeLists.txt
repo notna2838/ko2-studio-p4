@@ -20,6 +20,7 @@ idf_component_register(
         "apps/app_photo_frame.c"
         "apps/app_ai_art.c"
         "apps/app_jellyfin.c"
+        "apps/app_la_marzocco.c"
     INCLUDE_DIRS "." "apps" "core"
     REQUIRES
         lcd7b
