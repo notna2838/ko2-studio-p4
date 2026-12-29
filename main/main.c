@@ -17,6 +17,7 @@
 #include "core/usb_midi_host.h"
 #include "core/ko2_sequencer.h"
 #include "core/wifi_manager.h"
+#include "core/usb_sd_sync.h"
 
 static const char *TAG = "ko2_studio_p4";
 
@@ -81,6 +82,9 @@ void app_main(void)
 
     /* 5. Bring up ESP32-C6 Wi-Fi 6 + LAN Web Uploader asynchronously */
     wifi_manager_init();
+
+    /* 6. Start USB-Serial/JTAG (COM3) high-speed SD file transfer receiver */
+    usb_sd_sync_init();
 
     ESP_LOGI(TAG, "KO2 Studio P4 ready (%dx%d)", LCD7B_WIDTH, LCD7B_HEIGHT);
 }

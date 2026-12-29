@@ -5,6 +5,7 @@ idf_component_register(
         "app_manager.c"
         "core/sd_storage.c"
         "core/usb_midi_host.c"
+        "core/usb_sd_sync.c"
         "core/wifi_manager.c"
         "core/inflate_raw.c"
         "core/pak_parser.c"
@@ -28,6 +29,7 @@ idf_component_register(
         heap
         esp_timer
         esp_driver_jpeg
+        esp_driver_usb_serial_jtag
         fatfs
         nvs_flash
         esp_wifi
