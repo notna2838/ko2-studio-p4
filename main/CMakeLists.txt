@@ -35,7 +35,6 @@ idf_component_register(
         esp_event
         esp_http_server
         esp_http_client
-        json
 )
 
 idf_component_get_property(LVGL_LIB lvgl__lvgl COMPONENT_LIB)

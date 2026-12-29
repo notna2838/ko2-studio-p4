@@ -33,10 +33,7 @@ jobs:
             local log="/tmp/idf_step.log"
             if ! "$@" 2>&1 | tee "$log"; then
               local tail_err
-              tail_err=$(grep -E "error:|CMake Error|FAILED:|fatal error|Could not|ERROR" "$log" | tail -n 20 | tr '\n' ' ')
-              if [ -z "$tail_err" ]; then
-                tail_err=$(tail -n 20 "$log" | tr '\n' ' ')
-              fi
+              tail_err=$(tail -n 35 "$log" | tr '\n' ' ')
               echo "::error::Build failed in '$*': $tail_err"
               exit 1
             fi
