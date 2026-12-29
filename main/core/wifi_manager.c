@@ -433,7 +433,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         xSemaphoreGive(s_mux);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
-        wifi_ap_record_t ap;
+        wifi_ap_record_t ap = { 0 };
         int8_t rssi = 0;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             rssi = ap.rssi;
@@ -544,7 +544,9 @@ esp_err_t wifi_manager_init(void)
 
 void wifi_manager_get_status(wifi_mgr_status_t *out_status)
 {
-    if (!out_status || !s_mux) return;
+    if (!out_status) return;
+    memset(out_status, 0, sizeof(*out_status));
+    if (!s_mux) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     *out_status = s_status;
     xSemaphoreGive(s_mux);
@@ -552,7 +554,7 @@ void wifi_manager_get_status(wifi_mgr_status_t *out_status)
 
 bool wifi_manager_is_connected(void)
 {
-    wifi_mgr_status_t st;
+    wifi_mgr_status_t st = { 0 };
     wifi_manager_get_status(&st);
     return st.state == WIFI_STATE_CONNECTED;
 }

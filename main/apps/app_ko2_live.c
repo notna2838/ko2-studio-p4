@@ -90,7 +90,7 @@ static void on_play_click(lv_event_t *e) { (void)e; ko2_seq_toggle_play(); }
 static void on_bpm_delta(lv_event_t *e)
 {
     int d = (int)(intptr_t)lv_event_get_user_data(e);
-    ko2_seq_snapshot_t st;
+    ko2_seq_snapshot_t st = { 0 };
     ko2_seq_get_snapshot(&st);
     ko2_seq_set_bpm(st.bpm + (float)d);
 }
@@ -98,7 +98,7 @@ static void on_tap_click(lv_event_t *e) { (void)e; ko2_seq_tap_tempo(); }
 static void on_swing_click(lv_event_t *e)
 {
     (void)e;
-    ko2_seq_snapshot_t st;
+    ko2_seq_snapshot_t st = { 0 };
     ko2_seq_get_snapshot(&st);
     uint8_t next = (st.swing_ticks < 4) ? 4 : (st.swing_ticks < 8) ? 8 : (st.swing_ticks < 12) ? 12 : 0;
     ko2_seq_set_swing(next);
@@ -106,21 +106,21 @@ static void on_swing_click(lv_event_t *e)
 static void on_mode_click(lv_event_t *e)
 {
     (void)e;
-    ko2_seq_snapshot_t st;
+    ko2_seq_snapshot_t st = { 0 };
     ko2_seq_get_snapshot(&st);
     ko2_seq_set_perf_mode(st.perf_mode == KO2_PERF_LOOP ? KO2_PERF_AUTOFLOW : KO2_PERF_LOOP);
 }
 static void on_quant_click(lv_event_t *e)
 {
     (void)e;
-    ko2_seq_snapshot_t st;
+    ko2_seq_snapshot_t st = { 0 };
     ko2_seq_get_snapshot(&st);
     ko2_seq_set_quantize_bars(st.quantize_bars == 1 ? 4 : 1);
 }
 static void on_sysex_click(lv_event_t *e)
 {
     (void)e;
-    ko2_seq_snapshot_t st;
+    ko2_seq_snapshot_t st = { 0 };
     ko2_seq_get_snapshot(&st);
     ko2_seq_set_sysex_auto(!st.sysex_auto_switch);
 }
@@ -279,7 +279,7 @@ static void refresh_pad_labels(void)
 static void ui_sync_timer_cb(lv_timer_t *t)
 {
     (void)t;
-    ko2_seq_snapshot_t st;
+    ko2_seq_snapshot_t st = { 0 };
     ko2_seq_get_snapshot(&st);
     const ko2_song_t *song = ko2_seq_get_active_song();
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000ULL);

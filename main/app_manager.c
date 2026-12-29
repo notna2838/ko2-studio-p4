@@ -33,7 +33,7 @@ static void update_status_pills(void)
     uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
 
     if (s_lbl_midi && s_dot_midi) {
-        usb_midi_status_t ms;
+        usb_midi_status_t ms = { 0 };
         usb_midi_get_status(&ms);
         bool recent = (ms.last_activity_ms > 0 && (now_ms - ms.last_activity_ms) < 250);
         if (ms.connected) {
@@ -49,7 +49,7 @@ static void update_status_pills(void)
     }
 
     if (s_lbl_wifi && s_dot_wifi) {
-        wifi_mgr_status_t ws;
+        wifi_mgr_status_t ws = { 0 };
         wifi_manager_get_status(&ws);
         if (ws.state == WIFI_STATE_CONNECTED && ws.ip_str[0]) {
             char buf[32];

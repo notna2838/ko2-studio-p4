@@ -53,7 +53,7 @@ static void refresh_all_status(void)
 {
     /* Wi-Fi 6 Status */
     if (s_lbl_wifi_stat) {
-        wifi_mgr_status_t ws;
+        wifi_mgr_status_t ws = { 0 };
         wifi_manager_get_status(&ws);
         const char *st_str = "IDLE";
         switch (ws.state) {
@@ -115,7 +115,7 @@ static void refresh_all_status(void)
         bool sd_ok = sd_storage_is_mounted();
         if (sd_ok) sd_storage_get_space_mb(&sd_tot, &sd_free);
 
-        usb_midi_status_t ms;
+        usb_midi_status_t ms = { 0 };
         usb_midi_get_status(&ms);
 
         char buf[384];

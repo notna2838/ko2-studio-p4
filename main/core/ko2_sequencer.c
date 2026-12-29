@@ -716,7 +716,9 @@ void ko2_seq_panic(void)
 
 void ko2_seq_get_snapshot(ko2_seq_snapshot_t *out)
 {
-    if (!out || !s_mux) return;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!s_mux) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     *out = s_st;
     xSemaphoreGive(s_mux);

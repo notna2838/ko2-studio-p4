@@ -259,7 +259,7 @@ static bool render_sd_mjpeg_frame(void)
     }
     if (jlen < 64) return false;
 
-    jpeg_decode_picture_info_t info;
+    jpeg_decode_picture_info_t info = { 0 };
     if (jpeg_decoder_get_info(s_jpg_in, (uint32_t)jlen, &info) != ESP_OK) {
         return false;
     }
