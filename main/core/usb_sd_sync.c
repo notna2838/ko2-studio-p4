@@ -239,8 +239,8 @@ static void usb_sd_sync_task(void *arg)
 esp_err_t usb_sd_sync_init(void)
 {
     usb_serial_jtag_driver_config_t cfg = {
-        .rx_buffer_size = 32768,
-        .tx_buffer_size = 4096,
+        .rx_buffer_size = 8192,
+        .tx_buffer_size = 2048,
     };
     esp_err_t err = usb_serial_jtag_driver_install(&cfg);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {

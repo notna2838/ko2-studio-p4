@@ -29,6 +29,7 @@ idf_component_register(
         heap
         esp_timer
         esp_driver_jpeg
+        esp_driver_ppa
         esp_driver_usb_serial_jtag
         fatfs
         nvs_flash

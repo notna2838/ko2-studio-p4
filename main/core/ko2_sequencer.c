@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -28,7 +29,7 @@ typedef struct {
 static SemaphoreHandle_t s_mux = NULL;
 static esp_timer_handle_t s_tick_timer = NULL;
 static ko2_setlist_t s_setlist;
-static ko2_pattern_t s_orig_group_a[KO2_MAX_PATTERNS];
+static ko2_pattern_t *s_orig_group_a = NULL;
 static bool s_has_orig_a = false;
 
 static ko2_seq_snapshot_t s_st;
@@ -322,6 +323,7 @@ void ko2_seq_init(void)
 {
     if (s_initialized) return;
     s_mux = xSemaphoreCreateMutex();
+    s_orig_group_a = (ko2_pattern_t *)heap_caps_calloc(KO2_MAX_PATTERNS, sizeof(ko2_pattern_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ko2_setlist_init(&s_setlist);
 
     memset(&s_st, 0, sizeof(s_st));
@@ -377,8 +379,10 @@ void ko2_seq_rescan_setlist(void)
         }
         s_st.queued_section = 0;
         s_st.active_morph = KO2_MORPH_ORIGINAL;
-        memcpy(s_orig_group_a, song->patterns[0], sizeof(s_orig_group_a));
-        s_has_orig_a = true;
+        if (s_orig_group_a) {
+            memcpy(s_orig_group_a, song->patterns[0], KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
+            s_has_orig_a = true;
+        }
     }
     xSemaphoreGive(s_mux);
     ESP_LOGI(TAG, "Setlist loaded: %u song(s)", (unsigned)s_setlist.count);
@@ -397,8 +401,8 @@ void ko2_seq_select_song(int idx)
     uint8_t sysex_proj = 0;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     if (idx < 0 || (size_t)idx >= s_setlist.count) { xSemaphoreGive(s_mux); return; }
-    if (s_has_orig_a && s_st.active_song_idx >= 0 && (size_t)s_st.active_song_idx < s_setlist.count) {
-        memcpy(s_setlist.songs[s_st.active_song_idx]->patterns[0], s_orig_group_a, sizeof(s_orig_group_a));
+    if (s_has_orig_a && s_orig_group_a && s_st.active_song_idx >= 0 && (size_t)s_st.active_song_idx < s_setlist.count) {
+        memcpy(s_setlist.songs[s_st.active_song_idx]->patterns[0], s_orig_group_a, KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
     }
 
     s_st.active_song_idx = idx;
@@ -416,8 +420,10 @@ void ko2_seq_select_song(int idx)
     s_st.active_morph = KO2_MORPH_ORIGINAL;
     s_song_order_pos = 0;
     s_tick = 0;
-    memcpy(s_orig_group_a, song->patterns[0], sizeof(s_orig_group_a));
-    s_has_orig_a = true;
+    if (s_orig_group_a) {
+        memcpy(s_orig_group_a, song->patterns[0], KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
+        s_has_orig_a = true;
+    }
 
     if (s_st.is_playing) restart_timer_locked();
     if (s_st.sysex_auto_switch && song->project_num >= 1 && song->project_num <= 9) sysex_proj = song->project_num;
@@ -572,7 +578,7 @@ void ko2_seq_morph_genre(ko2_genre_morph_t genre)
     if (!song) { xSemaphoreGive(s_mux); return; }
     s_st.active_morph = genre;
     if (genre == KO2_MORPH_ORIGINAL) {
-        if (s_has_orig_a) memcpy(song->patterns[0], s_orig_group_a, sizeof(s_orig_group_a));
+        if (s_has_orig_a && s_orig_group_a) memcpy(song->patterns[0], s_orig_group_a, KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
         xSemaphoreGive(s_mux);
         return;
     }
@@ -703,7 +709,7 @@ bool ko2_seq_toggle_step_hit(uint8_t sec_1_4, uint8_t grp_0_3, uint8_t bar_0_3, 
         } else if (pat->event_count < KO2_MAX_EVENTS) {
             add_pat_ev(pat, target, pad_1_12, 118);
             now_on = true;
-            if (grp_0_3 == 0 && s_has_orig_a) memcpy(s_orig_group_a, song->patterns[0], sizeof(s_orig_group_a));
+            if (grp_0_3 == 0 && s_has_orig_a && s_orig_group_a) memcpy(s_orig_group_a, song->patterns[0], KO2_MAX_PATTERNS * sizeof(ko2_pattern_t));
         }
     }
     xSemaphoreGive(s_mux);

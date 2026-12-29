@@ -72,13 +72,12 @@ static void update_status_pills(void)
     }
 
     if (s_lbl_psram) {
+        size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
         float psram_mb = (float)free_psram / (1024.0f * 1024.0f);
-        esp_chip_info_t info;
-        esp_chip_info(&info);
-        char buf[40];
-        snprintf(buf, sizeof(buf), "%.1fMB | v%d.%d",
-                 psram_mb, info.revision / 100, info.revision % 100);
+        char buf[44];
+        snprintf(buf, sizeof(buf), "IRAM:%uK | %.1fM",
+                 (unsigned)(free_int / 1024U), psram_mb);
         lv_label_set_text(s_lbl_psram, buf);
     }
 }

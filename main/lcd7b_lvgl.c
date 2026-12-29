@@ -5,6 +5,7 @@ lv_display_t *lcd7b_start_lvgl(esp_lv_adapter_rotation_t rotation,
                                esp_lv_adapter_tear_avoid_mode_t tear_mode, int buffers)
 {
     esp_lv_adapter_config_t adapter = ESP_LV_ADAPTER_DEFAULT_CONFIG();
+    adapter.task_stack_size = 16384;
     ESP_ERROR_CHECK(esp_lv_adapter_init(&adapter));
     esp_lv_adapter_display_config_t display = {
         .profile = {
