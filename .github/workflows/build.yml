@@ -19,12 +19,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install esp-bmgr-assist
-        run: python3 -m pip install --upgrade esp-bmgr-assist
-
       - name: Select Waveshare 7B board and build (${{ matrix.profile }})
+        shell: bash
         run: |
           source /opt/esp/idf/export.sh
+          python -m pip install --upgrade esp-bmgr-assist
           idf.py bmgr -b esp32_p4_wifi6_touch_lcd_7b
           SDKCONFIG_DEFAULTS="sdkconfig.defaults;config/esp32p4_${{ matrix.profile }}.defaults" idf.py set-target esp32p4
           idf.py build
