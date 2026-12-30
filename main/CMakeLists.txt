@@ -23,6 +23,8 @@ idf_component_register(
         "apps/app_jellyfin.c"
         "apps/app_la_marzocco.c"
         "apps/app_castle_fight.c"
+    EMBED_FILES
+        "assets/cf_map_bg.jpg"
     INCLUDE_DIRS "." "apps" "core"
     REQUIRES
         lcd7b
