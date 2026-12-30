@@ -127,8 +127,13 @@ class LaMarzoccoBridge:
         try:
             from pylamarzocco import LaMarzoccoCloudClient, LaMarzoccoMachine
             from pylamarzocco.const import DeviceType
-            from pylamarzocco.exceptions import AuthFail, PolicyAcceptanceRequired
+            from pylamarzocco.exceptions import AuthFail
             from pylamarzocco.util import InstallationKey, generate_installation_key
+            try:
+                from pylamarzocco.exceptions import PolicyAcceptanceRequired
+            except ImportError:
+                class PolicyAcceptanceRequired(Exception):  # type: ignore[no-redef]
+                    pass
         except Exception as exc:
             self.connected = False
             self.last_error = f"pylamarzocco import error: {exc}"
@@ -549,12 +554,13 @@ async def handle_steam(req: web.Request) -> web.Response:
     on = bool(data.get("on", True))
     lvl = max(1, min(3, int(data.get("level", 2))))
     try:
-        from pylamarzocco.const import STEAM_LEVEL_MODELS, SteamTargetLevel
+        from pylamarzocco.const import ModelCode, SteamTargetLevel
 
+        steam_level_models = (ModelCode.LINEA_MICRA, ModelCode.LINEA_MINI_R)
         ok = await bridge.machine.set_steam(on)
         if on:
             mc = getattr(bridge.machine.dashboard, "model_code", None)
-            if mc in STEAM_LEVEL_MODELS:
+            if mc in steam_level_models:
                 lvl_map = {1: SteamTargetLevel.LEVEL_1, 2: SteamTargetLevel.LEVEL_2, 3: SteamTargetLevel.LEVEL_3}
                 await bridge.machine.set_steam_level(lvl_map[lvl])
             else:
@@ -578,7 +584,9 @@ async def handle_settings(req: web.Request) -> web.Response:
     data = await req.json()
     errors: list[str] = []
 
-    from pylamarzocco.const import STEAM_LEVEL_MODELS, PreExtractionMode, SmartStandByType, SteamTargetLevel
+    from pylamarzocco.const import ModelCode, PreExtractionMode, SmartStandByType, SteamTargetLevel
+
+    steam_level_models = (ModelCode.LINEA_MICRA, ModelCode.LINEA_MINI_R)
 
     if "coffee_target_c" in data:
         try:
@@ -598,7 +606,7 @@ async def handle_settings(req: web.Request) -> web.Response:
         lvl = max(1, min(3, int(data["steam_level"])))
         try:
             mc = getattr(bridge.machine.dashboard, "model_code", None)
-            if mc in STEAM_LEVEL_MODELS:
+            if mc in steam_level_models:
                 lvl_map = {1: SteamTargetLevel.LEVEL_1, 2: SteamTargetLevel.LEVEL_2, 3: SteamTargetLevel.LEVEL_3}
                 await bridge.machine.set_steam_level(lvl_map[lvl])
             else:
