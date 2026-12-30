@@ -18,6 +18,7 @@
 #define UI_ACCENT_JELLYFIN  0x7C4DFF
 #define UI_ACCENT_SETUP     0x00E676
 #define UI_ACCENT_LM        0xD4A359
+#define UI_ACCENT_CASTLE    0xFF4757
 
 /* Layout constants (1024x600 panel) */
 #define UI_SCREEN_WIDTH     1024

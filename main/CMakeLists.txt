@@ -12,6 +12,7 @@ idf_component_register(
         "core/ko2_sequencer.c"
         "core/ko2_transfer.c"
         "core/fuzzy_engine.c"
+        "core/cf_engine.c"
         "apps/app_ko2_live.c"
         "apps/app_vj_clips.c"
         "apps/app_file_explorer.c"
@@ -21,6 +22,7 @@ idf_component_register(
         "apps/app_ai_art.c"
         "apps/app_jellyfin.c"
         "apps/app_la_marzocco.c"
+        "apps/app_castle_fight.c"
     INCLUDE_DIRS "." "apps" "core"
     REQUIRES
         lcd7b

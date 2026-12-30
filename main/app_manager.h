@@ -19,6 +19,7 @@ typedef enum {
     APP_ID_AI_ART,
     APP_ID_JELLYFIN,
     APP_ID_LA_MARZOCCO,
+    APP_ID_CASTLE_FIGHT,
 } app_id_t;
 
 typedef struct {

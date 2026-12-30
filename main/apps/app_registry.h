@@ -15,6 +15,7 @@ const app_desc_t *app_photo_frame_desc(void);
 const app_desc_t *app_ai_art_desc(void);
 const app_desc_t *app_jellyfin_desc(void);
 const app_desc_t *app_la_marzocco_desc(void);
+const app_desc_t *app_castle_fight_desc(void);
 
 #ifdef __cplusplus
 }
