@@ -64,7 +64,12 @@ typedef struct {
 
 typedef struct {
     bool live_connected;
+    bool bridge_reachable;
+    bool ws_connected;
+    bool temp_is_estimated;
     char model[32];
+    char serial_number[32];
+    char boiler_status[24];
     bool power_on;
     bool brewing;
     bool water_ok;
@@ -80,8 +85,22 @@ typedef struct {
     uint32_t total_coffees;
     uint32_t total_flushes;
     float shot_timer_s;
-    char status_msg[96];
+    char last_error[128];
+    char status_msg[128];
 } lm_state_t;
+
+typedef struct {
+    int last_poll_http;
+    uint32_t last_poll_dur_ms;
+    int last_write_http;
+    char last_write_cmd[24];
+    char last_write_err[96];
+    uint32_t poll_ok_cnt;
+    uint32_t poll_fail_cnt;
+    char bridge_ver[16];
+    char pylm_ver[24];
+    char diag_report[512];
+} lm_diag_t;
 
 typedef enum {
     LM_CMD_POLL = 0,
@@ -90,6 +109,8 @@ typedef enum {
     LM_CMD_SETTINGS,
     LM_CMD_SCHEDULE,
     LM_CMD_BACKFLUSH,
+    LM_CMD_DIAG,
+    LM_CMD_RECONNECT,
 } lm_cmd_type_t;
 
 typedef struct {
@@ -111,6 +132,7 @@ static lv_style_t s_st_btn;
 
 static lm_cfg_t s_cfg;
 static lm_state_t s_st;
+static lm_diag_t s_diag;
 static lm_preset_t s_presets[LM_PRESET_COUNT];
 static lm_schedule_t s_sched;
 static bool s_data_loaded = false;
@@ -121,6 +143,7 @@ static volatile bool s_net_busy = false;
 static uint32_t s_state_gen = 0;
 static uint32_t s_prev_gen = 0xFFFFFFFFU;
 static uint32_t s_last_poll_ms = 0;
+static uint32_t s_write_holdoff_until_ms = 0;
 
 /* Manual barista stopwatch (works alongside auto brew detection) */
 static bool s_sw_running = false;
@@ -190,6 +213,7 @@ static lv_obj_t *s_ta_url = NULL;
 static lv_obj_t *s_ta_tok = NULL;
 static lv_obj_t *s_ta_pfx = NULL;
 static lv_obj_t *s_lbl_set_msg = NULL;
+static lv_obj_t *s_lbl_diag_box = NULL;
 static lv_obj_t *s_kb_setup = NULL;
 
 static void switch_tab(lm_tab_t t);
@@ -273,7 +297,7 @@ static void clear_pane_ptrs(void)
     s_btn_sc_en = s_lbl_sc_wake = s_lbl_sc_sleep = s_lbl_sc_stby = s_lbl_sc_msg = NULL;
     memset(s_btn_sc_days, 0, sizeof(s_btn_sc_days));
     memset(s_btn_modes, 0, sizeof(s_btn_modes));
-    s_ta_url = s_ta_tok = s_ta_pfx = s_lbl_set_msg = s_kb_setup = NULL;
+    s_ta_url = s_ta_tok = s_ta_pfx = s_lbl_set_msg = s_lbl_diag_box = s_kb_setup = NULL;
 }
 
 static void fmt_hm(uint16_t mins, char *out, size_t len)
@@ -425,16 +449,87 @@ static char *lm_http_req(const char *method, const char *url, const char *bearer
     return resp;
 }
 
-static void parse_nas_bridge_status(const char *json_str)
+static void format_diag_report_locked(const lm_cfg_t *cfg)
 {
-    cJSON *j = cJSON_Parse(json_str);
-    if (!j) return;
+    const char *mstr = (cfg->mode == 0) ? "NAS Bridge (:8144)" : (cfg->mode == 1 ? "Home Assistant (:8123)" : "Local Demo");
+    snprintf(s_diag.diag_report, sizeof(s_diag.diag_report),
+             "MODE: %s  |  URL: %s\n"
+             "POLL: HTTP %d (%ums)  OK:%u  FAIL:%u  |  BRIDGE: %s  WS: %s\n"
+             "CLOUD: %s  |  MODEL: %s  S/N: %s\n"
+             "STATE: pwr=%s  boiler=%s  temp=%.1fC%s  target=%.1fC  steam=%s(L%u)\n"
+             "LAST WRITE: %s -> HTTP %d %s\n"
+             "DIAG: %s",
+             mstr, cfg->url,
+             s_diag.last_poll_http, (unsigned)s_diag.last_poll_dur_ms,
+             (unsigned)s_diag.poll_ok_cnt, (unsigned)s_diag.poll_fail_cnt,
+             s_diag.bridge_ver[0] ? s_diag.bridge_ver : (s_st.bridge_reachable ? "v1(UPDATE!)" : "n/a"),
+             s_st.ws_connected ? "LIVE" : "OFF",
+             s_st.live_connected ? "CONNECTED" : "DISCONNECTED",
+             s_st.model, s_st.serial_number[0] ? s_st.serial_number : "--",
+             s_st.power_on ? "ON" : "STBY",
+             s_st.boiler_status[0] ? s_st.boiler_status : "--",
+             s_st.coffee_temp_c, s_st.temp_is_estimated ? "(est)" : "",
+             s_st.coffee_target_c,
+             s_st.steam_on ? "ON" : "OFF", (unsigned)s_st.steam_level,
+             s_diag.last_write_cmd[0] ? s_diag.last_write_cmd : "none",
+             s_diag.last_write_http,
+             s_diag.last_write_err[0] ? s_diag.last_write_err : "OK",
+             s_st.last_error[0] ? s_st.last_error : (s_st.live_connected ? "Healthy — phone app can stay connected" : "Waiting for sync"));
+}
 
-    ensure_mux();
-    xSemaphoreTake(s_mux, portMAX_DELAY);
-    s_st.live_connected = true;
+static bool extract_json_error(const char *json_str, char *out, size_t out_len)
+{
+    if (!json_str || !out || out_len == 0) return false;
+    out[0] = '\0';
+    cJSON *j = cJSON_Parse(json_str);
+    if (!j) return false;
+    cJSON *e = cJSON_GetObjectItem(j, "error");
+    bool found = false;
+    if (cJSON_IsString(e) && e->valuestring && e->valuestring[0]) {
+        snprintf(out, out_len, "%s", e->valuestring);
+        found = true;
+    }
+    cJSON_Delete(j);
+    return found;
+}
+
+static void parse_nas_bridge_obj_locked(cJSON *j, const lm_cfg_t *cfg)
+{
     cJSON *v;
+    s_st.bridge_reachable = true;
+
+    cJSON *conn = cJSON_GetObjectItem(j, "connected");
+    bool is_conn = cJSON_IsBool(conn) ? cJSON_IsTrue(conn) : false;
+
+    if ((v = cJSON_GetObjectItem(j, "ws_connected")) && cJSON_IsBool(v)) s_st.ws_connected = cJSON_IsTrue(v);
+    else s_st.ws_connected = false;
+
+    if ((v = cJSON_GetObjectItem(j, "error")) && cJSON_IsString(v) && v->valuestring[0]) {
+        snprintf(s_st.last_error, sizeof(s_st.last_error), "%s", v->valuestring);
+    } else if (!is_conn) {
+        snprintf(s_st.last_error, sizeof(s_st.last_error),
+                 "Bridge reachable but Cloud NOT connected! Rebuild lm-nas-bridge v2 & check LM_EMAIL/LM_PASSWORD");
+    } else {
+        s_st.last_error[0] = '\0';
+    }
+
+    if (!is_conn) {
+        /* NEVER overwrite local target/settings with dummy 24.0C fallback when cloud is disconnected! */
+        s_st.live_connected = false;
+        snprintf(s_st.boiler_status, sizeof(s_st.boiler_status), "NoCloud");
+        snprintf(s_st.status_msg, sizeof(s_st.status_msg), "BRIDGE NO CLOUD: %.96s", s_st.last_error);
+        format_diag_report_locked(cfg);
+        s_state_gen++;
+        return;
+    }
+
+    s_st.live_connected = true;
     if ((v = cJSON_GetObjectItem(j, "model")) && cJSON_IsString(v)) snprintf(s_st.model, sizeof(s_st.model), "%s", v->valuestring);
+    if ((v = cJSON_GetObjectItem(j, "serial_number")) && cJSON_IsString(v)) snprintf(s_st.serial_number, sizeof(s_st.serial_number), "%s", v->valuestring);
+    if ((v = cJSON_GetObjectItem(j, "boiler_status")) && cJSON_IsString(v)) snprintf(s_st.boiler_status, sizeof(s_st.boiler_status), "%s", v->valuestring);
+    if ((v = cJSON_GetObjectItem(j, "temp_is_estimated")) && cJSON_IsBool(v)) s_st.temp_is_estimated = cJSON_IsTrue(v);
+    else s_st.temp_is_estimated = false;
+
     if ((v = cJSON_GetObjectItem(j, "power")) && cJSON_IsBool(v)) s_st.power_on = cJSON_IsTrue(v);
     if ((v = cJSON_GetObjectItem(j, "brewing")) && cJSON_IsBool(v)) s_st.brewing = cJSON_IsTrue(v);
     if ((v = cJSON_GetObjectItem(j, "water_ok")) && cJSON_IsBool(v)) s_st.water_ok = cJSON_IsTrue(v);
@@ -461,27 +556,69 @@ static void parse_nas_bridge_status(const char *json_str)
         if ((v = cJSON_GetObjectItem(sc, "wake_min")) && cJSON_IsNumber(v)) s_sched.wake_min = (uint16_t)v->valueint;
         if ((v = cJSON_GetObjectItem(sc, "sleep_min")) && cJSON_IsNumber(v)) s_sched.sleep_min = (uint16_t)v->valueint;
         if ((v = cJSON_GetObjectItem(sc, "days_mask")) && cJSON_IsNumber(v)) s_sched.days_mask = (uint8_t)v->valueint;
+        if ((v = cJSON_GetObjectItem(sc, "smart_standby_min")) && cJSON_IsNumber(v)) s_sched.smart_standby_min = (uint8_t)v->valueint;
     }
-    snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Live sync via Synology NAS Bridge");
+    snprintf(s_st.status_msg, sizeof(s_st.status_msg),
+             s_st.ws_connected ? "Live sync via NAS Bridge (WebSocket)" : "Live sync via NAS Bridge (Cloud REST)");
+    format_diag_report_locked(cfg);
     s_state_gen++;
+}
+
+static void parse_nas_bridge_status(const char *json_str, const lm_cfg_t *cfg)
+{
+    cJSON *j = cJSON_Parse(json_str);
+    if (!j) return;
+
+    ensure_mux();
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    parse_nas_bridge_obj_locked(j, cfg);
     xSemaphoreGive(s_mux);
     cJSON_Delete(j);
 }
 
-static bool ha_get_state(const lm_cfg_t *cfg, const char *entity_id, char *out_val, size_t out_len)
+static bool ha_state_valid_str(const char *s)
+{
+    if (!s || !s[0]) return false;
+    if (strcasecmp(s, "unknown") == 0 || strcasecmp(s, "unavailable") == 0 || strcasecmp(s, "none") == 0) return false;
+    return true;
+}
+
+static bool ha_parse_temp_c(const char *val_str, const char *unit_str, float *out_c)
+{
+    if (!ha_state_valid_str(val_str)) return false;
+    char *endp = NULL;
+    float v = strtof(val_str, &endp);
+    if (endp == val_str || !isfinite(v)) return false;
+    if (unit_str && (strstr(unit_str, "F") != NULL)) {
+        v = (v - 32.0f) * (5.0f / 9.0f);
+    }
+    if (v < 5.0f || v > 160.0f) return false;
+    *out_c = v;
+    return true;
+}
+
+static bool ha_get_state_ext(const lm_cfg_t *cfg, const char *entity_id, char *out_val, size_t out_len,
+                             char *out_unit, size_t unit_len, int *out_http)
 {
     char url[256];
     snprintf(url, sizeof(url), "%s/api/states/%s", cfg->url, entity_id);
     int code = 0;
     char *resp = lm_http_req("GET", url, cfg->token, NULL, &code, 2048);
+    if (out_http) *out_http = code;
+    if (out_unit && unit_len) out_unit[0] = '\0';
     bool ok = false;
     if (resp && code == 200) {
         cJSON *j = cJSON_Parse(resp);
         if (j) {
             cJSON *st = cJSON_GetObjectItem(j, "state");
-            if (cJSON_IsString(st)) {
+            if (cJSON_IsString(st) && ha_state_valid_str(st->valuestring)) {
                 snprintf(out_val, out_len, "%s", st->valuestring);
                 ok = true;
+            }
+            if (out_unit && unit_len) {
+                cJSON *attrs = cJSON_GetObjectItem(j, "attributes");
+                cJSON *uom = attrs ? cJSON_GetObjectItem(attrs, "unit_of_measurement") : NULL;
+                if (cJSON_IsString(uom)) snprintf(out_unit, unit_len, "%s", uom->valuestring);
             }
             cJSON_Delete(j);
         }
@@ -490,20 +627,57 @@ static bool ha_get_state(const lm_cfg_t *cfg, const char *entity_id, char *out_v
     return ok;
 }
 
-static bool ha_call_service(const lm_cfg_t *cfg, const char *domain, const char *service, const char *json_body)
+static bool ha_get_water_heater(const lm_cfg_t *cfg, const char *entity_id, float *out_cur_c, float *out_tgt_c)
+{
+    char url[256];
+    snprintf(url, sizeof(url), "%s/api/states/%s", cfg->url, entity_id);
+    int code = 0;
+    char *resp = lm_http_req("GET", url, cfg->token, NULL, &code, 2048);
+    bool ok = false;
+    if (resp && code == 200) {
+        cJSON *j = cJSON_Parse(resp);
+        cJSON *attrs = j ? cJSON_GetObjectItem(j, "attributes") : NULL;
+        if (cJSON_IsObject(attrs)) {
+            cJSON *uom = cJSON_GetObjectItem(attrs, "unit_of_measurement");
+            bool is_f = (cJSON_IsString(uom) && strstr(uom->valuestring, "F") != NULL);
+            cJSON *ct = cJSON_GetObjectItem(attrs, "current_temperature");
+            cJSON *tt = cJSON_GetObjectItem(attrs, "temperature");
+            if (cJSON_IsNumber(ct) && ct->valuedouble > 5.0) {
+                float v = (float)ct->valuedouble;
+                if (is_f) v = (v - 32.0f) * (5.0f / 9.0f);
+                if (out_cur_c) *out_cur_c = v;
+                ok = true;
+            }
+            if (cJSON_IsNumber(tt) && tt->valuedouble > 50.0) {
+                float v = (float)tt->valuedouble;
+                if (is_f) v = (v - 32.0f) * (5.0f / 9.0f);
+                if (out_tgt_c) *out_tgt_c = v;
+                ok = true;
+            }
+        }
+        cJSON_Delete(j);
+    }
+    free(resp);
+    return ok;
+}
+
+static int ha_call_service(const lm_cfg_t *cfg, const char *domain, const char *service, const char *json_body)
 {
     char url[256];
     snprintf(url, sizeof(url), "%s/api/services/%s/%s", cfg->url, domain, service);
     int code = 0;
     char *resp = lm_http_req("POST", url, cfg->token, json_body, &code, 512);
     free(resp);
-    return (code >= 200 && code < 300);
+    return code;
 }
 
 static void poll_home_assistant(const lm_cfg_t *cfg)
 {
-    char eid[96], val[48];
+    char eid[96], val[48], unit[16];
+    int http_code = 0;
     bool any_ok = false;
+    bool got_cur_temp = false;
+    uint32_t t0 = now_ms();
 
     lm_state_t ns;
     ensure_mux();
@@ -512,38 +686,87 @@ static void poll_home_assistant(const lm_cfg_t *cfg)
     xSemaphoreGive(s_mux);
 
     snprintf(eid, sizeof(eid), "switch.%s", cfg->ha_prefix);
-    if (ha_get_state(cfg, eid, val, sizeof(val))) { ns.power_on = (strcasecmp(val, "on") == 0); any_ok = true; }
+    if (ha_get_state_ext(cfg, eid, val, sizeof(val), NULL, 0, &http_code)) {
+        ns.power_on = (strcasecmp(val, "on") == 0);
+        any_ok = true;
+    }
 
     snprintf(eid, sizeof(eid), "switch.%s_steam_boiler", cfg->ha_prefix);
-    if (ha_get_state(cfg, eid, val, sizeof(val))) { ns.steam_on = (strcasecmp(val, "on") == 0); any_ok = true; }
+    if (ha_get_state_ext(cfg, eid, val, sizeof(val), NULL, 0, NULL)) {
+        ns.steam_on = (strcasecmp(val, "on") == 0);
+        any_ok = true;
+    }
 
+    float tmp_f = 0.0f;
     snprintf(eid, sizeof(eid), "number.%s_coffee_target_temperature", cfg->ha_prefix);
-    if (ha_get_state(cfg, eid, val, sizeof(val))) { ns.coffee_target_c = strtof(val, NULL); any_ok = true; }
+    if (ha_get_state_ext(cfg, eid, val, sizeof(val), unit, sizeof(unit), NULL) && ha_parse_temp_c(val, unit, &tmp_f)) {
+        ns.coffee_target_c = tmp_f;
+        any_ok = true;
+    }
 
     snprintf(eid, sizeof(eid), "sensor.%s_current_coffee_temperature", cfg->ha_prefix);
-    if (ha_get_state(cfg, eid, val, sizeof(val))) { ns.coffee_temp_c = strtof(val, NULL); any_ok = true; }
+    if (ha_get_state_ext(cfg, eid, val, sizeof(val), unit, sizeof(unit), NULL) && ha_parse_temp_c(val, unit, &tmp_f)) {
+        ns.coffee_temp_c = tmp_f;
+        ns.temp_is_estimated = false;
+        got_cur_temp = true;
+        any_ok = true;
+    }
+
+    if (!got_cur_temp) {
+        snprintf(eid, sizeof(eid), "water_heater.%s_coffee_boiler", cfg->ha_prefix);
+        float wh_cur = ns.coffee_temp_c, wh_tgt = ns.coffee_target_c;
+        if (ha_get_water_heater(cfg, eid, &wh_cur, &wh_tgt)) {
+            ns.coffee_temp_c = wh_cur;
+            ns.coffee_target_c = wh_tgt;
+            ns.temp_is_estimated = false;
+            got_cur_temp = true;
+            any_ok = true;
+        }
+    }
 
     snprintf(eid, sizeof(eid), "sensor.%s_current_steam_temperature", cfg->ha_prefix);
-    if (ha_get_state(cfg, eid, val, sizeof(val))) { ns.steam_temp_c = strtof(val, NULL); any_ok = true; }
+    if (ha_get_state_ext(cfg, eid, val, sizeof(val), unit, sizeof(unit), NULL) && ha_parse_temp_c(val, unit, &tmp_f)) {
+        ns.steam_temp_c = tmp_f;
+        any_ok = true;
+    }
 
     snprintf(eid, sizeof(eid), "binary_sensor.%s_water_tank_empty", cfg->ha_prefix);
-    if (ha_get_state(cfg, eid, val, sizeof(val))) { ns.water_ok = (strcasecmp(val, "on") != 0); any_ok = true; }
+    if (ha_get_state_ext(cfg, eid, val, sizeof(val), NULL, 0, NULL)) {
+        ns.water_ok = (strcasecmp(val, "on") != 0);
+        any_ok = true;
+    }
 
     snprintf(eid, sizeof(eid), "binary_sensor.%s_brewing_active", cfg->ha_prefix);
-    if (ha_get_state(cfg, eid, val, sizeof(val))) { ns.brewing = (strcasecmp(val, "on") == 0); any_ok = true; }
+    if (ha_get_state_ext(cfg, eid, val, sizeof(val), NULL, 0, NULL)) {
+        ns.brewing = (strcasecmp(val, "on") == 0);
+        any_ok = true;
+    }
 
     snprintf(eid, sizeof(eid), "sensor.%s_total_coffees_made", cfg->ha_prefix);
-    if (ha_get_state(cfg, eid, val, sizeof(val))) { ns.total_coffees = (uint32_t)strtoul(val, NULL, 10); any_ok = true; }
+    if (ha_get_state_ext(cfg, eid, val, sizeof(val), NULL, 0, NULL)) {
+        ns.total_coffees = (uint32_t)strtoul(val, NULL, 10);
+        any_ok = true;
+    }
 
     xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_diag.last_poll_http = http_code;
+    s_diag.last_poll_dur_ms = now_ms() - t0;
     if (any_ok) {
         s_st = ns;
         s_st.live_connected = true;
+        s_st.bridge_reachable = true;
+        s_st.last_error[0] = '\0';
+        s_diag.poll_ok_cnt++;
         snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Live sync via Home Assistant (%s)", cfg->ha_prefix);
     } else {
         s_st.live_connected = false;
-        snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Home Assistant unreachable (check URL, token & prefix)");
+        s_st.bridge_reachable = (http_code > 0);
+        s_diag.poll_fail_cnt++;
+        snprintf(s_st.last_error, sizeof(s_st.last_error),
+                 "HA HTTP %d for switch.%.48s (check URL, token & prefix)", http_code, cfg->ha_prefix);
+        snprintf(s_st.status_msg, sizeof(s_st.status_msg), "%s", s_st.last_error);
     }
+    format_diag_report_locked(cfg);
     s_state_gen++;
     xSemaphoreGive(s_mux);
 }
@@ -586,49 +809,130 @@ static void lm_worker_task(void *arg)
     }
 
     if (cfg.mode == 0) {
-        /* Mode 0: Synology NAS La Marzocco Bridge (simple JSON REST) */
-        char url[224];
+        /* Mode 0: Synology NAS La Marzocco Bridge (JSON REST + Diagnostics) */
+        char url[240];
         int code = 0;
-        if (cmd->type == LM_CMD_POLL) {
-            snprintf(url, sizeof(url), "%s/api/status", cfg.url);
+        uint32_t t0 = now_ms();
+        if (cmd->type == LM_CMD_POLL || cmd->type == LM_CMD_DIAG) {
+            snprintf(url, sizeof(url), "%s/api/status%s", cfg.url, (cmd->type == LM_CMD_DIAG) ? "?force=1" : "");
             char *resp = lm_http_req("GET", url, cfg.token, NULL, &code, 4096);
+            uint32_t dur = now_ms() - t0;
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            s_diag.last_poll_http = code;
+            s_diag.last_poll_dur_ms = dur;
+            if (resp && code == 200) s_diag.poll_ok_cnt++;
+            else s_diag.poll_fail_cnt++;
+            xSemaphoreGive(s_mux);
+
             if (resp && code == 200) {
-                parse_nas_bridge_status(resp);
+                parse_nas_bridge_status(resp, &cfg);
             } else {
                 xSemaphoreTake(s_mux, portMAX_DELAY);
                 s_st.live_connected = false;
-                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "NAS Bridge offline (%s) — showing preview", cfg.url);
+                s_st.bridge_reachable = (code > 0);
+                snprintf(s_st.last_error, sizeof(s_st.last_error), "NAS Bridge HTTP %d (%.80s)", code, cfg.url);
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "%s", s_st.last_error);
+                format_diag_report_locked(&cfg);
                 s_state_gen++;
                 xSemaphoreGive(s_mux);
             }
             free(resp);
+
+            /* Also fetch /api/debug on explicit diagnostics run to read bridge + pylamarzocco versions */
+            if (cmd->type == LM_CMD_DIAG) {
+                snprintf(url, sizeof(url), "%s/api/debug", cfg.url);
+                int dcode = 0;
+                char *dresp = lm_http_req("GET", url, cfg.token, NULL, &dcode, 4096);
+                xSemaphoreTake(s_mux, portMAX_DELAY);
+                if (dresp && dcode == 200) {
+                    cJSON *dj = cJSON_Parse(dresp);
+                    if (dj) {
+                        cJSON *bv = cJSON_GetObjectItem(dj, "bridge_version");
+                        cJSON *pv = cJSON_GetObjectItem(dj, "pylamarzocco_version");
+                        cJSON *le = cJSON_GetObjectItem(dj, "last_error");
+                        if (cJSON_IsString(bv)) snprintf(s_diag.bridge_ver, sizeof(s_diag.bridge_ver), "v%s", bv->valuestring);
+                        if (cJSON_IsString(pv)) snprintf(s_diag.pylm_ver, sizeof(s_diag.pylm_ver), "%s", pv->valuestring);
+                        if (cJSON_IsString(le) && le->valuestring[0]) snprintf(s_st.last_error, sizeof(s_st.last_error), "%s", le->valuestring);
+                        cJSON_Delete(dj);
+                    }
+                } else if (dcode == 404) {
+                    snprintf(s_diag.bridge_ver, sizeof(s_diag.bridge_ver), "v1(OLD!)");
+                    snprintf(s_st.last_error, sizeof(s_st.last_error),
+                             "NAS runs OLD bridge v1 (/api/debug 404)! Update server.py & run: docker compose up -d --build");
+                }
+                format_diag_report_locked(&cfg);
+                s_state_gen++;
+                xSemaphoreGive(s_mux);
+                free(dresp);
+            }
+        } else if (cmd->type == LM_CMD_RECONNECT) {
+            snprintf(url, sizeof(url), "%s/api/reconnect", cfg.url);
+            char *r = lm_http_req("POST", url, cfg.token, "{}", &code, 2048);
+            char errb[96] = { 0 };
+            extract_json_error(r, errb, sizeof(errb));
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "RECONNECT");
+            s_diag.last_write_http = code;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s",
+                     errb[0] ? errb : (code == 200 ? "OK" : (code == 404 ? "Old bridge v1 (rebuild!)" : "Failed")));
+            if (code == 200 && r) {
+                cJSON *rj = cJSON_Parse(r);
+                cJSON *stj = rj ? cJSON_GetObjectItem(rj, "status") : NULL;
+                if (cJSON_IsObject(stj)) parse_nas_bridge_obj_locked(stj, &cfg);
+                if (rj) cJSON_Delete(rj);
+            } else {
+                snprintf(s_st.last_error, sizeof(s_st.last_error), "Reconnect HTTP %d: %.80s", code, s_diag.last_write_err);
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "%s", s_st.last_error);
+                format_diag_report_locked(&cfg);
+                s_state_gen++;
+            }
+            xSemaphoreGive(s_mux);
+            free(r);
         } else if (cmd->type == LM_CMD_POWER) {
-            char body[48];
+            char body[48], errb[96] = { 0 };
             snprintf(url, sizeof(url), "%s/api/power", cfg.url);
             snprintf(body, sizeof(body), "{\"on\":%s}", cmd->bval ? "true" : "false");
-            char *r = lm_http_req("POST", url, cfg.token, body, &code, 512);
+            char *r = lm_http_req("POST", url, cfg.token, body, &code, 1024);
+            extract_json_error(r, errb, sizeof(errb));
             free(r);
             xSemaphoreTake(s_mux, portMAX_DELAY);
-            s_st.power_on = cmd->bval;
-            if (code == 200) snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Power command sent to La Marzocco!");
-            else snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Bridge HTTP %d (applied locally)", code);
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "POWER");
+            s_diag.last_write_http = code;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", errb[0] ? errb : (code == 200 ? "OK" : "Error"));
+            if (code == 200) {
+                s_st.power_on = cmd->bval;
+                s_write_holdoff_until_ms = now_ms() + 6000U;
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Power command sent to La Marzocco!");
+            } else {
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Power failed (HTTP %d): %.72s", code, s_diag.last_write_err);
+            }
+            format_diag_report_locked(&cfg);
             s_state_gen++;
             xSemaphoreGive(s_mux);
         } else if (cmd->type == LM_CMD_STEAM) {
-            char body[64];
+            char body[64], errb[96] = { 0 };
             snprintf(url, sizeof(url), "%s/api/steam", cfg.url);
             snprintf(body, sizeof(body), "{\"on\":%s,\"level\":%u}", cmd->bval ? "true" : "false", (unsigned)(cmd->uval ? cmd->uval : 2));
-            char *r = lm_http_req("POST", url, cfg.token, body, &code, 512);
+            char *r = lm_http_req("POST", url, cfg.token, body, &code, 1024);
+            extract_json_error(r, errb, sizeof(errb));
             free(r);
             xSemaphoreTake(s_mux, portMAX_DELAY);
-            s_st.steam_on = cmd->bval;
-            if (cmd->uval >= 1 && cmd->uval <= 3) s_st.steam_level = cmd->uval;
-            if (code == 200) snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Steam boiler updated!");
-            else snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Bridge HTTP %d", code);
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "STEAM");
+            s_diag.last_write_http = code;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", errb[0] ? errb : (code == 200 ? "OK" : "Error"));
+            if (code == 200) {
+                s_st.steam_on = cmd->bval;
+                if (cmd->uval >= 1 && cmd->uval <= 3) s_st.steam_level = cmd->uval;
+                s_write_holdoff_until_ms = now_ms() + 6000U;
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Steam boiler updated!");
+            } else {
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Steam failed (HTTP %d): %.72s", code, s_diag.last_write_err);
+            }
+            format_diag_report_locked(&cfg);
             s_state_gen++;
             xSemaphoreGive(s_mux);
         } else if (cmd->type == LM_CMD_SETTINGS) {
-            char body[256];
+            char body[256], errb[96] = { 0 };
             const char *pbm = (cmd->preset.prebrew_mode == 2) ? "preinfusion" : (cmd->preset.prebrew_mode == 1 ? "prebrew" : "off");
             snprintf(url, sizeof(url), "%s/api/settings", cfg.url);
             snprintf(body, sizeof(body),
@@ -637,22 +941,31 @@ static void lm_worker_task(void *arg)
                      cmd->preset.coffee_target_c, (cmd->preset.steam_level > 0) ? "true" : "false",
                      (unsigned)(cmd->preset.steam_level ? cmd->preset.steam_level : 1),
                      pbm, cmd->preset.prebrew_on_s, cmd->preset.prebrew_off_s, (unsigned)cmd->preset.smart_standby_min);
-            char *r = lm_http_req("POST", url, cfg.token, body, &code, 512);
+            char *r = lm_http_req("POST", url, cfg.token, body, &code, 1024);
+            extract_json_error(r, errb, sizeof(errb));
             free(r);
             xSemaphoreTake(s_mux, portMAX_DELAY);
-            s_st.coffee_target_c = cmd->preset.coffee_target_c;
-            s_st.steam_on = (cmd->preset.steam_level > 0);
-            if (s_st.steam_on) s_st.steam_level = cmd->preset.steam_level;
-            s_st.prebrew_mode = cmd->preset.prebrew_mode;
-            s_st.prebrew_on_s = cmd->preset.prebrew_on_s;
-            s_st.prebrew_off_s = cmd->preset.prebrew_off_s;
-            s_st.smart_standby_min = cmd->preset.smart_standby_min;
-            snprintf(s_st.status_msg, sizeof(s_st.status_msg),
-                     (code == 200) ? "Applied profile to La Marzocco!" : "Profile applied locally (Bridge offline)");
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "SETTINGS");
+            s_diag.last_write_http = code;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", errb[0] ? errb : (code == 200 ? "OK" : "Error"));
+            if (code == 200) {
+                s_st.coffee_target_c = cmd->preset.coffee_target_c;
+                s_st.steam_on = (cmd->preset.steam_level > 0);
+                if (s_st.steam_on) s_st.steam_level = cmd->preset.steam_level;
+                s_st.prebrew_mode = cmd->preset.prebrew_mode;
+                s_st.prebrew_on_s = cmd->preset.prebrew_on_s;
+                s_st.prebrew_off_s = cmd->preset.prebrew_off_s;
+                s_st.smart_standby_min = cmd->preset.smart_standby_min;
+                s_write_holdoff_until_ms = now_ms() + 6000U;
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Applied settings to La Marzocco!");
+            } else {
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Settings failed (HTTP %d): %.68s", code, s_diag.last_write_err);
+            }
+            format_diag_report_locked(&cfg);
             s_state_gen++;
             xSemaphoreGive(s_mux);
         } else if (cmd->type == LM_CMD_SCHEDULE) {
-            char body[160], ws[8], ss[8];
+            char body[160], ws[8], ss[8], errb[96] = { 0 };
             fmt_hm(cmd->sched.wake_min, ws, sizeof(ws));
             fmt_hm(cmd->sched.sleep_min, ss, sizeof(ss));
             snprintf(url, sizeof(url), "%s/api/schedule", cfg.url);
@@ -661,46 +974,79 @@ static void lm_worker_task(void *arg)
                      cmd->sched.enabled ? "true" : "false", ws, ss,
                      (unsigned)cmd->sched.wake_min, (unsigned)cmd->sched.sleep_min,
                      (unsigned)cmd->sched.days_mask, (unsigned)cmd->sched.smart_standby_min);
-            char *r = lm_http_req("POST", url, cfg.token, body, &code, 512);
+            char *r = lm_http_req("POST", url, cfg.token, body, &code, 1024);
+            extract_json_error(r, errb, sizeof(errb));
             free(r);
             xSemaphoreTake(s_mux, portMAX_DELAY);
-            snprintf(s_st.status_msg, sizeof(s_st.status_msg),
-                     (code == 200) ? "Schedule pushed to La Marzocco!" : "Schedule saved to NVS (Bridge offline)");
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "SCHEDULE");
+            s_diag.last_write_http = code;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", errb[0] ? errb : (code == 200 ? "OK" : "Error"));
+            if (code == 200) {
+                s_write_holdoff_until_ms = now_ms() + 6000U;
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Schedule pushed to La Marzocco!");
+            } else {
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Schedule failed (HTTP %d): %.68s", code, s_diag.last_write_err);
+            }
+            format_diag_report_locked(&cfg);
             s_state_gen++;
             xSemaphoreGive(s_mux);
         } else if (cmd->type == LM_CMD_BACKFLUSH) {
+            char errb[96] = { 0 };
             snprintf(url, sizeof(url), "%s/api/backflush", cfg.url);
             char *r = lm_http_req("POST", url, cfg.token, "{}", &code, 512);
+            extract_json_error(r, errb, sizeof(errb));
             free(r);
             xSemaphoreTake(s_mux, portMAX_DELAY);
-            snprintf(s_st.status_msg, sizeof(s_st.status_msg),
-                     (code == 200) ? "Backflush cycle started on machine!" : "Backflush failed (Bridge offline)");
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "BACKFLUSH");
+            s_diag.last_write_http = code;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", errb[0] ? errb : (code == 200 ? "OK" : "Error"));
+            if (code == 200) {
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Backflush cycle started on machine!");
+            } else {
+                snprintf(s_st.status_msg, sizeof(s_st.status_msg), "Backflush failed (HTTP %d)", code);
+            }
+            format_diag_report_locked(&cfg);
             s_state_gen++;
             xSemaphoreGive(s_mux);
         }
     } else if (cfg.mode == 1) {
         /* Mode 1: Direct Home Assistant REST API */
-        if (cmd->type == LM_CMD_POLL) {
+        int hc = 0;
+        if (cmd->type == LM_CMD_POLL || cmd->type == LM_CMD_DIAG || cmd->type == LM_CMD_RECONNECT) {
             poll_home_assistant(&cfg);
         } else if (cmd->type == LM_CMD_POWER) {
             char body[120];
             snprintf(body, sizeof(body), "{\"entity_id\":\"switch.%s\"}", cfg.ha_prefix);
-            ha_call_service(&cfg, "switch", cmd->bval ? "turn_on" : "turn_off", body);
-            poll_home_assistant(&cfg);
+            hc = ha_call_service(&cfg, "switch", cmd->bval ? "turn_on" : "turn_off", body);
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "HA POWER");
+            s_diag.last_write_http = hc;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", (hc >= 200 && hc < 300) ? "OK" : "Entity/Token err");
+            if (hc >= 200 && hc < 300) { s_st.power_on = cmd->bval; s_write_holdoff_until_ms = now_ms() + 6000U; }
+            format_diag_report_locked(&cfg);
+            s_state_gen++;
+            xSemaphoreGive(s_mux);
         } else if (cmd->type == LM_CMD_STEAM) {
             char body[140];
             snprintf(body, sizeof(body), "{\"entity_id\":\"switch.%s_steam_boiler\"}", cfg.ha_prefix);
-            ha_call_service(&cfg, "switch", cmd->bval ? "turn_on" : "turn_off", body);
+            hc = ha_call_service(&cfg, "switch", cmd->bval ? "turn_on" : "turn_off", body);
             if (cmd->bval && cmd->uval >= 1 && cmd->uval <= 3) {
                 snprintf(body, sizeof(body), "{\"entity_id\":\"select.%s_steam_level\",\"option\":\"%u\"}", cfg.ha_prefix, (unsigned)cmd->uval);
                 ha_call_service(&cfg, "select", "select_option", body);
             }
-            poll_home_assistant(&cfg);
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "HA STEAM");
+            s_diag.last_write_http = hc;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", (hc >= 200 && hc < 300) ? "OK" : "Entity/Token err");
+            if (hc >= 200 && hc < 300) { s_st.steam_on = cmd->bval; if (cmd->uval >= 1 && cmd->uval <= 3) s_st.steam_level = cmd->uval; s_write_holdoff_until_ms = now_ms() + 6000U; }
+            format_diag_report_locked(&cfg);
+            s_state_gen++;
+            xSemaphoreGive(s_mux);
         } else if (cmd->type == LM_CMD_SETTINGS) {
             char body[160];
             snprintf(body, sizeof(body), "{\"entity_id\":\"number.%s_coffee_target_temperature\",\"value\":%.1f}",
                      cfg.ha_prefix, cmd->preset.coffee_target_c);
-            ha_call_service(&cfg, "number", "set_value", body);
+            hc = ha_call_service(&cfg, "number", "set_value", body);
             snprintf(body, sizeof(body), "{\"entity_id\":\"switch.%s_steam_boiler\"}", cfg.ha_prefix);
             ha_call_service(&cfg, "switch", (cmd->preset.steam_level > 0) ? "turn_on" : "turn_off", body);
             if (cmd->preset.steam_level > 0) {
@@ -714,17 +1060,40 @@ static void lm_worker_task(void *arg)
             snprintf(body, sizeof(body), "{\"entity_id\":\"number.%s_prebrew_off_time\",\"value\":%.1f}",
                      cfg.ha_prefix, cmd->preset.prebrew_off_s);
             ha_call_service(&cfg, "number", "set_value", body);
-            poll_home_assistant(&cfg);
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "HA SETTINGS");
+            s_diag.last_write_http = hc;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", (hc >= 200 && hc < 300) ? "OK" : "Entity/Token err");
+            if (hc >= 200 && hc < 300) {
+                s_st.coffee_target_c = cmd->preset.coffee_target_c;
+                s_write_holdoff_until_ms = now_ms() + 6000U;
+            }
+            format_diag_report_locked(&cfg);
+            s_state_gen++;
+            xSemaphoreGive(s_mux);
         } else if (cmd->type == LM_CMD_SCHEDULE) {
             char body[140];
             snprintf(body, sizeof(body), "{\"entity_id\":\"switch.%s_auto_on_off\"}", cfg.ha_prefix);
-            ha_call_service(&cfg, "switch", cmd->sched.enabled ? "turn_on" : "turn_off", body);
-            poll_home_assistant(&cfg);
+            hc = ha_call_service(&cfg, "switch", cmd->sched.enabled ? "turn_on" : "turn_off", body);
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "HA SCHED");
+            s_diag.last_write_http = hc;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", (hc >= 200 && hc < 300) ? "OK" : "Entity/Token err");
+            if (hc >= 200 && hc < 300) s_write_holdoff_until_ms = now_ms() + 6000U;
+            format_diag_report_locked(&cfg);
+            s_state_gen++;
+            xSemaphoreGive(s_mux);
         } else if (cmd->type == LM_CMD_BACKFLUSH) {
             char body[140];
             snprintf(body, sizeof(body), "{\"entity_id\":\"button.%s_start_backflush\"}", cfg.ha_prefix);
-            ha_call_service(&cfg, "button", "press", body);
-            poll_home_assistant(&cfg);
+            hc = ha_call_service(&cfg, "button", "press", body);
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            snprintf(s_diag.last_write_cmd, sizeof(s_diag.last_write_cmd), "HA FLUSH");
+            s_diag.last_write_http = hc;
+            snprintf(s_diag.last_write_err, sizeof(s_diag.last_write_err), "%s", (hc >= 200 && hc < 300) ? "OK" : "Entity/Token err");
+            format_diag_report_locked(&cfg);
+            s_state_gen++;
+            xSemaphoreGive(s_mux);
         }
     }
 
@@ -986,8 +1355,24 @@ static void on_setup_save(lv_event_t *e)
     wifi_manager_set_lm_cfg(&s_cfg);
     xSemaphoreGive(s_mux);
 
-    if (s_lbl_set_msg) lv_label_set_text(s_lbl_set_msg, "Saved to NVS — polling La Marzocco now...");
-    lm_cmd_t c = { .type = LM_CMD_POLL };
+    if (s_lbl_set_msg) lv_label_set_text(s_lbl_set_msg, "Saved to NVS — running diagnostics now...");
+    lm_cmd_t c = { .type = LM_CMD_DIAG };
+    dispatch_cmd(&c);
+}
+
+static void on_run_diag(lv_event_t *e)
+{
+    (void)e;
+    if (s_lbl_set_msg) lv_label_set_text(s_lbl_set_msg, "Probing bridge / cloud diagnostics...");
+    lm_cmd_t c = { .type = LM_CMD_DIAG };
+    dispatch_cmd(&c);
+}
+
+static void on_bridge_reconnect(lv_event_t *e)
+{
+    (void)e;
+    if (s_lbl_set_msg) lv_label_set_text(s_lbl_set_msg, "Requesting NAS Bridge to reconnect La Marzocco Cloud...");
+    lm_cmd_t c = { .type = LM_CMD_RECONNECT };
     dispatch_cmd(&c);
 }
 
@@ -1483,27 +1868,50 @@ static void build_setup_pane(lv_obj_t *pane)
     lv_obj_t *l3 = lv_label_create(card); lv_label_set_text(l3, "API Token (Optional for NAS Bridge; Long-Lived Token for Home Assistant)"); lv_obj_set_pos(l3, 0, 144);
     lv_obj_set_style_text_color(l3, lv_color_hex(LM_MUTED), LV_PART_MAIN); lv_obj_set_style_text_font(l3, &lv_font_montserrat_12, LV_PART_MAIN);
     s_ta_tok = lv_textarea_create(card); lv_textarea_set_one_line(s_ta_tok, true); lv_textarea_set_password_mode(s_ta_tok, true);
-    lv_obj_set_pos(s_ta_tok, 0, 162); lv_obj_set_size(s_ta_tok, 640, 40);
+    lv_obj_set_pos(s_ta_tok, 0, 162); lv_obj_set_size(s_ta_tok, 480, 40);
     lv_textarea_set_placeholder_text(s_ta_tok, s_cfg.token[0] ? "(Token saved in NVS)" : "Leave empty for open LAN NAS bridge");
     lv_obj_add_event_cb(s_ta_tok, on_setup_ta_focus, LV_EVENT_FOCUSED, NULL);
 
-    lv_obj_t *bs = make_btn(card, LV_SYMBOL_OK "  SAVE & CONNECT", 314, 42, LM_GOLD, LM_GOLD, LM_BG, &lv_font_montserrat_14, on_setup_save, NULL);
-    lv_obj_set_pos(bs, 660, 161);
+    lv_obj_t *bs = make_btn(card, LV_SYMBOL_OK " SAVE", 140, 42, LM_GOLD, LM_GOLD, LM_BG, &lv_font_montserrat_12, on_setup_save, NULL);
+    lv_obj_set_pos(bs, 494, 161);
+    lv_obj_t *bd = make_btn(card, LV_SYMBOL_REFRESH " DIAGNOSTICS", 168, 42, LM_CARD_ALT, LM_STEAM_COL, LM_STEAM_COL, &lv_font_montserrat_12, on_run_diag, NULL);
+    lv_obj_set_pos(bd, 646, 161);
+    lv_obj_t *br = make_btn(card, "RECONNECT", 148, 42, LM_CARD_ALT, LM_EMERALD, LM_EMERALD, &lv_font_montserrat_12, on_bridge_reconnect, NULL);
+    lv_obj_set_pos(br, 826, 161);
 
     wifi_mgr_status_t ws = { 0 };
     wifi_manager_get_status(&ws);
     s_lbl_set_msg = lv_label_create(card);
-    lv_obj_set_pos(s_lbl_set_msg, 0, 214);
-    lv_obj_set_width(s_lbl_set_msg, 960);
-    lv_label_set_long_mode(s_lbl_set_msg, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(s_lbl_set_msg, lv_color_hex(LM_IVORY), LV_PART_MAIN);
+    lv_obj_set_pos(s_lbl_set_msg, 0, 210);
+    lv_obj_set_width(s_lbl_set_msg, 974);
+    lv_label_set_long_mode(s_lbl_set_msg, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_color(s_lbl_set_msg, lv_color_hex(LM_GOLD), LV_PART_MAIN);
     lv_obj_set_style_text_font(s_lbl_set_msg, &lv_font_montserrat_12, LV_PART_MAIN);
-    char guide[280];
+    char guide[192];
     snprintf(guide, sizeof(guide),
-             "Easy PC Setup: Open http://%s/ in your browser to paste URL & Token.\n"
-             "Synology NAS Bridge: Run tools/lm-nas-bridge (docker compose up -d) on your NAS (port 8144) — uses official pylamarzocco!",
+             "Web Setup: http://%s/  |  Phone app stays connected safely (separate Cloud InstallationKey)",
              ws.ip_str[0] ? ws.ip_str : "<ESP-IP>");
     lv_label_set_text(s_lbl_set_msg, guide);
+
+    /* Live Diagnostics Console Card */
+    lv_obj_t *dcard = make_card(card, 0, 234, 974, 206);
+    lv_obj_set_style_bg_color(dcard, lv_color_hex(LM_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_color(dcard, lv_color_hex(LM_GOLD), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(dcard, 12, LV_PART_MAIN);
+
+    s_lbl_diag_box = lv_label_create(dcard);
+    lv_obj_set_pos(s_lbl_diag_box, 0, 0);
+    lv_obj_set_width(s_lbl_diag_box, 946);
+    lv_label_set_long_mode(s_lbl_diag_box, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(s_lbl_diag_box, lv_color_hex(LM_IVORY), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_diag_box, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_line_space(s_lbl_diag_box, 5, LV_PART_MAIN);
+
+    ensure_mux();
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    format_diag_report_locked(&s_cfg);
+    lv_label_set_text(s_lbl_diag_box, s_diag.diag_report);
+    xSemaphoreGive(s_mux);
 
     s_kb_setup = lv_keyboard_create(card);
     lv_obj_set_size(s_kb_setup, 974, 200);
@@ -1512,6 +1920,8 @@ static void build_setup_pane(lv_obj_t *pane)
     lv_obj_add_event_cb(s_kb_setup, on_kb_hide, LV_EVENT_ALL, NULL);
 
     refresh_setup_modes();
+    lm_cmd_t c = { .type = LM_CMD_DIAG };
+    dispatch_cmd(&c);
 }
 
 static void switch_tab(lm_tab_t t)
@@ -1544,17 +1954,18 @@ static void lm_timer_cb(lv_timer_t *t)
     (void)t;
     uint32_t now = now_ms();
 
-    /* Auto-poll machine status every 3s while app is active */
-    if (s_cfg.mode != 2 && wifi_manager_is_connected() && !s_net_busy && (now - s_last_poll_ms) >= 3000U) {
+    /* Auto-poll machine status every 3s while app is active (respecting post-write holdoff) */
+    bool in_holdoff = (s_write_holdoff_until_ms > 0 && (int32_t)(now - s_write_holdoff_until_ms) < 0);
+    if (s_cfg.mode != 2 && wifi_manager_is_connected() && !s_net_busy && !in_holdoff && (now - s_last_poll_ms) >= 3000U) {
         s_last_poll_ms = now;
         lm_cmd_t c = { .type = LM_CMD_POLL };
         dispatch_cmd(&c);
     }
 
-    /* Gentle demo temperature ramp when in local demo/offline preview */
+    /* Gentle demo temperature ramp ONLY in explicit Local Demo mode (mode == 2) */
     ensure_mux();
     xSemaphoreTake(s_mux, portMAX_DELAY);
-    if (!s_st.live_connected) {
+    if (s_cfg.mode == 2) {
         float tgt = s_st.power_on ? s_st.coffee_target_c : 28.0f;
         float diff = tgt - s_st.coffee_temp_c;
         if (fabsf(diff) > 0.05f) {
@@ -1567,6 +1978,8 @@ static void lm_timer_cb(lv_timer_t *t)
     lm_state_t st = s_st;
     lm_schedule_t sc = s_sched;
     uint32_t gen = s_state_gen;
+    char diag_copy[512];
+    snprintf(diag_copy, sizeof(diag_copy), "%s", s_diag.diag_report);
     xSemaphoreGive(s_mux);
 
     /* Update live stopwatch */
@@ -1583,26 +1996,41 @@ static void lm_timer_cb(lv_timer_t *t)
     }
 
     /* Update top live status pill */
-    bool at_temp = st.power_on && (fabsf(st.coffee_temp_c - st.coffee_target_c) <= 0.8f);
+    bool boiler_ready = st.power_on && (strcasecmp(st.boiler_status, "Ready") == 0 ||
+                                        (st.boiler_status[0] == '\0' && fabsf(st.coffee_temp_c - st.coffee_target_c) <= 0.8f));
+    bool boiler_heating = st.power_on && (strcasecmp(st.boiler_status, "HeatingUp") == 0 ||
+                                          (!boiler_ready && st.live_connected));
     if (s_lbl_model) lv_label_set_text(s_lbl_model, st.model);
     if (s_lbl_state_pill && s_dot_state) {
         char sp[44];
         uint32_t col = LM_MUTED;
-        if (st.brewing) {
+        if (s_cfg.mode != 2 && !st.live_connected) {
+            snprintf(sp, sizeof(sp), st.bridge_reachable ? "BRIDGE: NO CLOUD" : "OFFLINE");
+            col = LM_ROSSO;
+        } else if (st.brewing) {
             snprintf(sp, sizeof(sp), "BREWING  %.1fs", disp_shot);
             col = LM_ROSSO;
         } else if (!st.power_on) {
             snprintf(sp, sizeof(sp), st.live_connected ? "STANDBY" : "DEMO • STANDBY");
             col = LM_MUTED;
-        } else if (at_temp) {
-            snprintf(sp, sizeof(sp), st.live_connected ? "READY • %.1f°C" : "DEMO • %.1f°C", st.coffee_temp_c);
+        } else if (boiler_ready) {
+            snprintf(sp, sizeof(sp), st.live_connected ? "READY • %.1f°C" : "DEMO • %.1f°C", st.coffee_target_c);
             col = st.live_connected ? LM_EMERALD : LM_GOLD;
         } else {
-            snprintf(sp, sizeof(sp), "HEATING • %.1f°C", st.coffee_temp_c);
+            snprintf(sp, sizeof(sp), "HEATING • %.1f°C", st.temp_is_estimated ? st.coffee_target_c : st.coffee_temp_c);
             col = LM_GOLD;
         }
         lv_label_set_text(s_lbl_state_pill, sp);
         lv_obj_set_style_bg_color(s_dot_state, lv_color_hex(col), LV_PART_MAIN);
+    }
+
+    /* Refresh diagnostics box on SETUP tab when state changes */
+    if (s_tab == LM_TAB_SETUP) {
+        if (gen != s_prev_gen && s_lbl_diag_box) {
+            s_prev_gen = gen;
+            lv_label_set_text(s_lbl_diag_box, diag_copy);
+        }
+        return;
     }
 
     if (s_tab != LM_TAB_STATUS) return;
@@ -1650,17 +2078,28 @@ static void lm_timer_cb(lv_timer_t *t)
 
     /* Boiler arc & temperatures */
     if (s_arc_coffee) {
-        int v = (int)roundf(st.coffee_temp_c * 10.0f);
+        float arc_t = (st.live_connected && st.temp_is_estimated)
+                          ? (boiler_ready ? st.coffee_target_c : (boiler_heating ? (st.coffee_target_c - 4.0f) : 80.0f))
+                          : st.coffee_temp_c;
+        int v = (int)roundf(arc_t * 10.0f);
         if (v < 800) v = 800;
         if (v > 1000) v = 1000;
         lv_arc_set_value(s_arc_coffee, v);
         lv_obj_set_style_arc_color(s_arc_coffee,
-                                   lv_color_hex(!st.power_on ? LM_BORDER : (at_temp ? LM_GOLD : LM_ROSSO)),
+                                   lv_color_hex(!st.power_on ? LM_BORDER : (boiler_ready ? LM_GOLD : LM_ROSSO)),
                                    LV_PART_INDICATOR);
     }
     if (s_lbl_temp_big) {
         char tb[20];
-        snprintf(tb, sizeof(tb), "%.1f°C", st.coffee_temp_c);
+        if (s_cfg.mode != 2 && !st.live_connected) {
+            snprintf(tb, sizeof(tb), "--.-°C");
+        } else if (st.live_connected && st.temp_is_estimated) {
+            if (!st.power_on) snprintf(tb, sizeof(tb), "STBY");
+            else if (boiler_ready) snprintf(tb, sizeof(tb), "%.1f°C", st.coffee_target_c);
+            else snprintf(tb, sizeof(tb), "HEAT");
+        } else {
+            snprintf(tb, sizeof(tb), "%.1f°C", st.coffee_temp_c);
+        }
         lv_label_set_text(s_lbl_temp_big, tb);
     }
     if (s_lbl_temp_tgt) {
@@ -1669,8 +2108,10 @@ static void lm_timer_cb(lv_timer_t *t)
         lv_label_set_text(s_lbl_temp_tgt, tb);
     }
     if (s_lbl_boiler_st) {
-        const char *bs = !st.power_on ? "STANDBY" : (at_temp ? "READY" : "HEATING");
-        uint32_t bc = !st.power_on ? LM_MUTED : (at_temp ? LM_EMERALD : LM_ROSSO);
+        const char *bs = (s_cfg.mode != 2 && !st.live_connected) ? (st.bridge_reachable ? "NO CLOUD" : "OFFLINE")
+                         : (!st.power_on ? "STANDBY" : (boiler_ready ? "READY" : "HEATING"));
+        uint32_t bc = (s_cfg.mode != 2 && !st.live_connected) ? LM_ROSSO
+                      : (!st.power_on ? LM_MUTED : (boiler_ready ? LM_EMERALD : LM_ROSSO));
         lv_label_set_text(s_lbl_boiler_st, bs);
         lv_obj_set_style_text_color(s_lbl_boiler_st, lv_color_hex(bc), LV_PART_MAIN);
     }

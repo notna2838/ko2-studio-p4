@@ -5,9 +5,15 @@ services:
     restart: unless-stopped
     ports:
       - "8144:8144"
+    volumes:
+      - lm-bridge-data:/data
     environment:
       - LM_EMAIL=${LM_EMAIL}
       - LM_PASSWORD=${LM_PASSWORD}
       - LM_SERIAL=${LM_SERIAL:-}
       - BRIDGE_TOKEN=${BRIDGE_TOKEN:-}
+      - KEY_FILE=/data/installation_key.json
       - PORT=8144
+
+volumes:
+  lm-bridge-data:

@@ -10,3 +10,5 @@ sdkconfig.old
 *.map
 .vscode/
 .DS_Store
+.env
+**/.env
