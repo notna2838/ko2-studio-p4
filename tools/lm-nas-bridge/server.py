@@ -27,6 +27,30 @@ from aiohttp import ClientSession, web
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("lm-bridge")
 
+# Capture recent pylamarzocco debug/warning lines (redacted) so /api/debug shows the EXACT
+# 401/403 response body from La Marzocco Cloud instead of only generic "Access forbidden."
+_PYLM_LOG_RING: list[str] = []
+
+
+class _RingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = self.format(record)
+        for secret in (os.environ.get("LM_PASSWORD", ""), os.environ.get("BRIDGE_TOKEN", "")):
+            if secret and len(secret) >= 3:
+                msg = msg.replace(secret, "***")
+        if "accessToken" in msg or "refreshToken" in msg or "bleAuthToken" in msg:
+            msg = msg[:160] + "... [redacted]"
+        _PYLM_LOG_RING.append(msg[:400])
+        if len(_PYLM_LOG_RING) > 25:
+            del _PYLM_LOG_RING[:-25]
+
+
+_pylm_logger = logging.getLogger("pylamarzocco")
+_pylm_logger.setLevel(logging.DEBUG)
+_rh = _RingHandler()
+_rh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+_pylm_logger.addHandler(_rh)
+
 LM_EMAIL = os.environ.get("LM_EMAIL", "").strip()
 LM_PASSWORD = os.environ.get("LM_PASSWORD", "").strip()
 LM_SERIAL = os.environ.get("LM_SERIAL", "").strip()
@@ -68,6 +92,7 @@ class LaMarzoccoBridge:
 
         self.connected = False
         self.ws_connected = False
+        self.auth_halted = False
         self.last_error = "Initializing..."
         self.last_refresh = 0.0
         self.last_stats_refresh = 0.0
@@ -106,8 +131,10 @@ class LaMarzoccoBridge:
     async def _background_loop(self) -> None:
         while True:
             try:
-                await asyncio.sleep(30)
+                await asyncio.sleep(60)
                 if not self.connected:
+                    if self.auth_halted:
+                        continue  # Do not hammer /auth/signin on 401/403 (triggers Cloud lockouts!)
                     log.info("Retrying La Marzocco Cloud connection...")
                     await self.connect()
                 else:
@@ -167,15 +194,15 @@ class LaMarzoccoBridge:
                     things = await self.cloud.list_things()
                 except PolicyAcceptanceRequired:
                     self.connected = False
-                    self.last_error = "Open the official La Marzocco phone app once and accept the latest privacy policy"
+                    self.auth_halted = True
+                    self.last_error = "Open the official La Marzocco phone app once and accept the latest privacy policy (or POST /api/accept-policy)"
                     log.error(self.last_error)
                     return False
                 except AuthFail as exc:
-                    # If the saved key was invalidated, regenerate once next retry
-                    if self.key_path.exists():
-                        log.warning("AuthFail with existing key (%s); check LM_EMAIL/LM_PASSWORD", exc)
                     self.connected = False
-                    self.last_error = f"Authentication failed ({exc}) — verify LM_EMAIL and LM_PASSWORD"
+                    self.auth_halted = True
+                    detail = next((m for m in reversed(_PYLM_LOG_RING) if "forbidden" in m.lower() or "auth" in m.lower()), "")
+                    self.last_error = f"Authentication failed ({exc}) — {detail[-180:] if detail else 'check LM_EMAIL/LM_PASSWORD & accept T&C in LM app'}"
                     log.error(self.last_error)
                     return False
 
@@ -196,6 +223,7 @@ class LaMarzoccoBridge:
                 await self._refresh_extras_unlocked()
 
                 self.connected = True
+                self.auth_halted = False
                 self.last_error = ""
                 self.last_refresh = time.monotonic()
 
@@ -299,6 +327,7 @@ class LaMarzoccoBridge:
             try:
                 await self.machine.get_dashboard()
                 self.connected = True
+                self.auth_halted = False
                 self.last_error = ""
                 self.last_refresh = time.monotonic()
                 if include_extras or (now - self.last_stats_refresh) >= 60.0:
@@ -487,6 +516,8 @@ class LaMarzoccoBridge:
             "active_model": self.model_name,
             "key_file": str(self.key_path),
             "key_exists": self.key_path.exists(),
+            "auth_halted": self.auth_halted,
+            "recent_cloud_logs": list(_PYLM_LOG_RING[-12:]),
             "status": self.build_status(),
             "raw_machine": raw,
         }
@@ -525,8 +556,35 @@ async def handle_debug(req: web.Request) -> web.Response:
 async def handle_reconnect(req: web.Request) -> web.Response:
     if not check_auth(req):
         return web.Response(status=401, text="Unauthorized")
+    bridge.auth_halted = False
     ok = await bridge.connect()
     return web.json_response({"ok": ok, "error": bridge.last_error, "status": bridge.build_status()}, status=200 if ok else 503)
+
+
+async def handle_reset_key(req: web.Request) -> web.Response:
+    if not check_auth(req):
+        return web.Response(status=401, text="Unauthorized")
+    bridge.auth_halted = False
+    try:
+        bridge.key_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    ok = await bridge.connect()
+    return web.json_response({"ok": ok, "error": bridge.last_error, "status": bridge.build_status()}, status=200 if ok else 503)
+
+
+async def handle_accept_policy(req: web.Request) -> web.Response:
+    if not check_auth(req):
+        return web.Response(status=401, text="Unauthorized")
+    if not bridge.cloud:
+        return web.json_response({"ok": False, "error": "Cloud client not initialized"}, status=503)
+    try:
+        await bridge.cloud.accept_privacy_policy()
+        bridge.auth_halted = False
+        ok = await bridge.connect()
+        return web.json_response({"ok": ok, "error": bridge.last_error, "status": bridge.build_status()}, status=200 if ok else 503)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=502)
 
 
 async def handle_power(req: web.Request) -> web.Response:
@@ -731,6 +789,8 @@ def main() -> None:
     app.router.add_get("/api/status", handle_status)
     app.router.add_get("/api/debug", handle_debug)
     app.router.add_post("/api/reconnect", handle_reconnect)
+    app.router.add_post("/api/reset-key", handle_reset_key)
+    app.router.add_post("/api/accept-policy", handle_accept_policy)
     app.router.add_post("/api/power", handle_power)
     app.router.add_post("/api/steam", handle_steam)
     app.router.add_post("/api/settings", handle_settings)
