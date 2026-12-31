@@ -320,7 +320,15 @@ class LaMarzoccoBridge:
         if not self.machine:
             return
         now = time.monotonic()
-        min_gap = 12.0 if self.ws_connected else 4.0
+        # Faster polling when brewing so shot end is detected promptly!
+        is_brewing = False
+        try:
+            from pylamarzocco.const import MachineState, WidgetType
+            st_obj = (getattr(self.machine.dashboard, "config", {}) or {}).get(WidgetType.CM_MACHINE_STATUS)
+            is_brewing = (getattr(st_obj, "status", None) == MachineState.BREWING) or bool(getattr(st_obj, "brewing_start_time", None))
+        except Exception:
+            pass
+        min_gap = 0.8 if is_brewing else (12.0 if self.ws_connected else 4.0)
         if not force and (now - self.last_refresh) < min_gap:
             return
         async with self.lock:
@@ -492,7 +500,7 @@ class LaMarzoccoBridge:
             "smart_standby_min": self.schedule["smart_standby_min"],
             "total_coffees": total_coffees,
             "total_flushes": total_flushes,
-            "shot_timer_s": round(shot_timer_s, 1),
+            "shot_timer_s": round(shot_timer_s, 2),
             "schedule": self.schedule,
         }
 

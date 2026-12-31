@@ -25,6 +25,13 @@ idf_component_register(
         "apps/app_castle_fight.c"
     EMBED_FILES
         "assets/cf_map_bg.jpg"
+        "assets/coffee_scan.html"
+        "assets/lm_step1.jpg"
+        "assets/lm_step2.jpg"
+        "assets/lm_step3.jpg"
+        "assets/lm_step4.jpg"
+        "assets/lm_step5.jpg"
+        "assets/lm_step6.jpg"
     INCLUDE_DIRS "." "apps" "core"
     REQUIRES
         lcd7b

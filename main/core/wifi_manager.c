@@ -192,6 +192,7 @@ static const char *WEB_STUDIO_HTML =
     "<input id='lmpfx' type='text' placeholder='HA prefix (linea_micra)' style='width:140px'>"
     "<input id='lmtok' type='password' placeholder='Token (HA / Bridge)' style='width:160px'>"
     "<button class='warn' onclick='saveLm()'>SAVE LA MARZOCCO</button>"
+    "<a href='/coffee-scan' style='display:inline-block;padding:8px 12px;border-radius:8px;background:#d4a359;color:#0d0b0a;font-weight:700;text-decoration:none'>PHONE COFFEE SCANNER</a>"
     "</div><div id='st'>Ready.</div></div>"
     "<div class='card'><div class='row' style='justify-content:space-between'>"
     "<strong id='curpath'>/</strong><button onclick='upDir()'>.. UP</button></div>"
@@ -533,6 +534,152 @@ static esp_err_t http_lm_cfg_post(httpd_req_t *req)
         return ESP_FAIL;
     }
     httpd_resp_sendstr(req, "La Marzocco settings saved! Open La Marzocco app on ESP32-P4.");
+    return ESP_OK;
+}
+
+/* -------------------- La Marzocco Phone Barcode Scanner & Presets Bridge -------------------- */
+
+extern const uint8_t coffee_scan_html_start[] asm("_binary_coffee_scan_html_start");
+extern const uint8_t coffee_scan_html_end[]   asm("_binary_coffee_scan_html_end");
+
+static lm_preset_meta_t s_lm_pmeta[LM_PRESET_META_MAX] = {
+    { "Light Nordic",   94.5f, 2 },
+    { "House Espresso", 93.5f, 2 },
+    { "Dark Italian",   91.5f, 3 },
+    { "Decaf / Night",  92.0f, 0 },
+    { "Single Origin",  94.0f, 2 },
+    { "Custom Profile", 93.0f, 2 },
+};
+static size_t s_lm_pmeta_cnt = LM_PRESET_META_MAX;
+static bool s_lm_scan_pending = false;
+static uint8_t s_lm_scan_preset = 0;
+static char s_lm_scan_bean[28] = "";
+static char s_lm_scan_code[24] = "";
+
+static esp_err_t http_coffee_scan_get(httpd_req_t *req)
+{
+    size_t sz = (size_t)(coffee_scan_html_end - coffee_scan_html_start);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, (const char *)coffee_scan_html_start, (ssize_t)sz);
+}
+
+static esp_err_t http_lm_barcodes_get(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON *parr = cJSON_CreateArray();
+    if (s_mux) xSemaphoreTake(s_mux, portMAX_DELAY);
+    for (size_t i = 0; i < s_lm_pmeta_cnt && i < LM_PRESET_META_MAX; i++) {
+        cJSON *po = cJSON_CreateObject();
+        cJSON_AddStringToObject(po, "name", s_lm_pmeta[i].name);
+        cJSON_AddNumberToObject(po, "temp", s_lm_pmeta[i].coffee_target_c);
+        cJSON_AddNumberToObject(po, "steam", s_lm_pmeta[i].steam_level);
+        cJSON_AddItemToArray(parr, po);
+    }
+    if (s_mux) xSemaphoreGive(s_mux);
+    cJSON_AddItemToObject(root, "presets", parr);
+
+    lm_barcode_t list[LM_MAX_BARCODES];
+    size_t cnt = wifi_manager_get_lm_barcodes(list, LM_MAX_BARCODES);
+    cJSON *barr = cJSON_CreateArray();
+    for (size_t i = 0; i < cnt; i++) {
+        cJSON *bo = cJSON_CreateObject();
+        cJSON_AddStringToObject(bo, "code", list[i].code);
+        cJSON_AddStringToObject(bo, "bean", list[i].bean);
+        cJSON_AddNumberToObject(bo, "preset", list[i].preset_idx);
+        cJSON_AddItemToArray(barr, bo);
+    }
+    cJSON_AddItemToObject(root, "barcodes", barr);
+
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send(req, json ? json : "{}", HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return err;
+}
+
+static esp_err_t http_lm_barcodes_post(httpd_req_t *req)
+{
+    char body[256] = { 0 };
+    if (req->content_len <= 0 || req->content_len >= sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
+        return ESP_FAIL;
+    }
+    int r = httpd_req_recv(req, body, req->content_len);
+    if (r <= 0) return ESP_FAIL;
+    body[r] = '\0';
+
+    cJSON *j = cJSON_Parse(body);
+    if (!j) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad JSON"); return ESP_FAIL; }
+    cJSON *jc = cJSON_GetObjectItem(j, "code");
+    cJSON *jb = cJSON_GetObjectItem(j, "bean");
+    cJSON *jp = cJSON_GetObjectItem(j, "preset");
+    if (!cJSON_IsString(jc) || !jc->valuestring[0]) {
+        cJSON_Delete(j);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing code");
+        return ESP_FAIL;
+    }
+    lm_barcode_t item = { 0 };
+    snprintf(item.code, sizeof(item.code), "%s", jc->valuestring);
+    snprintf(item.bean, sizeof(item.bean), "%s", (cJSON_IsString(jb) && jb->valuestring[0]) ? jb->valuestring : "Coffee Bag");
+    item.preset_idx = (cJSON_IsNumber(jp) && jp->valueint >= 0 && jp->valueint < LM_PRESET_META_MAX)
+                          ? (uint8_t)jp->valueint : 0;
+    cJSON_Delete(j);
+
+    if (wifi_manager_upsert_lm_barcode(&item) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS save failed");
+        return ESP_FAIL;
+    }
+    httpd_resp_sendstr(req, "OK");
+    return ESP_OK;
+}
+
+static esp_err_t http_lm_barcodes_delete(httpd_req_t *req)
+{
+    char body[128] = { 0 };
+    if (req->content_len <= 0 || req->content_len >= sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
+        return ESP_FAIL;
+    }
+    int r = httpd_req_recv(req, body, req->content_len);
+    if (r <= 0) return ESP_FAIL;
+    body[r] = '\0';
+    cJSON *j = cJSON_Parse(body);
+    if (!j) return ESP_FAIL;
+    cJSON *jc = cJSON_GetObjectItem(j, "code");
+    if (cJSON_IsString(jc) && jc->valuestring[0]) wifi_manager_delete_lm_barcode(jc->valuestring);
+    cJSON_Delete(j);
+    httpd_resp_sendstr(req, "OK");
+    return ESP_OK;
+}
+
+static esp_err_t http_lm_scan_apply_post(httpd_req_t *req)
+{
+    char body[256] = { 0 };
+    if (req->content_len <= 0 || req->content_len >= sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
+        return ESP_FAIL;
+    }
+    int r = httpd_req_recv(req, body, req->content_len);
+    if (r <= 0) return ESP_FAIL;
+    body[r] = '\0';
+    cJSON *j = cJSON_Parse(body);
+    if (!j) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad JSON"); return ESP_FAIL; }
+    cJSON *jp = cJSON_GetObjectItem(j, "preset");
+    cJSON *jb = cJSON_GetObjectItem(j, "bean");
+    cJSON *jc = cJSON_GetObjectItem(j, "code");
+    uint8_t idx = (cJSON_IsNumber(jp) && jp->valueint >= 0 && jp->valueint < LM_PRESET_META_MAX)
+                      ? (uint8_t)jp->valueint : 0;
+    if (s_mux) xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_lm_scan_preset = idx;
+    snprintf(s_lm_scan_bean, sizeof(s_lm_scan_bean), "%s",
+             (cJSON_IsString(jb) && jb->valuestring[0]) ? jb->valuestring : s_lm_pmeta[idx].name);
+    snprintf(s_lm_scan_code, sizeof(s_lm_scan_code), "%s",
+             (cJSON_IsString(jc) && jc->valuestring[0]) ? jc->valuestring : "");
+    s_lm_scan_pending = true;
+    if (s_mux) xSemaphoreGive(s_mux);
+    cJSON_Delete(j);
+    httpd_resp_sendstr(req, "Applied preset on ESP32-P4!");
     return ESP_OK;
 }
 
@@ -900,7 +1047,7 @@ static void start_http_server(void)
 {
     if (s_httpd != NULL) return;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 32;
+    cfg.max_uri_handlers = 40;
     cfg.stack_size = 10240;
     cfg.recv_wait_timeout = 25;
     cfg.send_wait_timeout = 25;
@@ -923,6 +1070,11 @@ static void start_http_server(void)
     static const httpd_uri_t u_jf_post   = { .uri = "/api/jellyfin-cfg",  .method = HTTP_POST,      .handler = http_jellyfin_cfg_post };
     static const httpd_uri_t u_lm_get    = { .uri = "/api/lm-cfg",        .method = HTTP_GET,       .handler = http_lm_cfg_get };
     static const httpd_uri_t u_lm_post   = { .uri = "/api/lm-cfg",        .method = HTTP_POST,      .handler = http_lm_cfg_post };
+    static const httpd_uri_t u_cscan     = { .uri = "/coffee-scan",       .method = HTTP_GET,       .handler = http_coffee_scan_get };
+    static const httpd_uri_t u_lmbc_get  = { .uri = "/api/lm-barcodes",   .method = HTTP_GET,       .handler = http_lm_barcodes_get };
+    static const httpd_uri_t u_lmbc_post = { .uri = "/api/lm-barcodes",   .method = HTTP_POST,      .handler = http_lm_barcodes_post };
+    static const httpd_uri_t u_lmbc_del  = { .uri = "/api/lm-barcodes",   .method = HTTP_DELETE,    .handler = http_lm_barcodes_delete };
+    static const httpd_uri_t u_lmscan    = { .uri = "/api/lm-scan-apply", .method = HTTP_POST,      .handler = http_lm_scan_apply_post };
 
     /* WebDAV endpoints for native Windows File Explorer drive mapping (http://<IP>/dav) */
     static const httpd_uri_t u_dav_opt   = { .uri = "/dav*", .method = HTTP_OPTIONS,   .handler = dav_options_handler };
@@ -950,6 +1102,11 @@ static void start_http_server(void)
     httpd_register_uri_handler(s_httpd, &u_jf_post);
     httpd_register_uri_handler(s_httpd, &u_lm_get);
     httpd_register_uri_handler(s_httpd, &u_lm_post);
+    httpd_register_uri_handler(s_httpd, &u_cscan);
+    httpd_register_uri_handler(s_httpd, &u_lmbc_get);
+    httpd_register_uri_handler(s_httpd, &u_lmbc_post);
+    httpd_register_uri_handler(s_httpd, &u_lmbc_del);
+    httpd_register_uri_handler(s_httpd, &u_lmscan);
 
     httpd_register_uri_handler(s_httpd, &u_dav_opt);
     httpd_register_uri_handler(s_httpd, &u_dav_pf);
@@ -1391,4 +1548,138 @@ esp_err_t wifi_manager_set_lm_cfg(const lm_cfg_t *cfg)
     err = nvs_commit(h);
     nvs_close(h);
     return err;
+}
+
+void wifi_manager_get_lm_hue_cfg(lm_hue_cfg_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->enabled = false;
+    snprintf(out->bridge_ip, sizeof(out->bridge_ip), "192.168.178.50");
+    out->light_id = 1;
+    snprintf(out->light_name, sizeof(out->light_name), "Light 1");
+    out->curve = 0;
+    out->min_bri = 18;
+    out->max_bri = 235;
+    out->off_on_standby = true;
+    out->guide_enabled = true;
+
+    nvs_handle_t h;
+    if (nvs_open("ko2_lm_ext", NVS_READONLY, &h) == ESP_OK) {
+        size_t sz = sizeof(lm_hue_cfg_t);
+        if (nvs_get_blob(h, "hue", out, &sz) == ESP_OK) {
+            if (out->min_bri == 0) out->min_bri = 10;
+            if (out->max_bri < out->min_bri) out->max_bri = 235;
+            if (out->light_id == 0) out->light_id = 1;
+            if (out->curve > 2) out->curve = 0;
+        }
+        nvs_close(h);
+    }
+}
+
+esp_err_t wifi_manager_set_lm_hue_cfg(const lm_hue_cfg_t *cfg)
+{
+    if (!cfg) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("ko2_lm_ext", NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    nvs_set_blob(h, "hue", cfg, sizeof(lm_hue_cfg_t));
+    err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+size_t wifi_manager_get_lm_barcodes(lm_barcode_t *out, size_t max_items)
+{
+    if (!out || max_items == 0) return 0;
+    lm_barcode_t tmp[LM_MAX_BARCODES];
+    memset(tmp, 0, sizeof(tmp));
+    size_t cnt = 0;
+    nvs_handle_t h;
+    if (nvs_open("ko2_lm_bc", NVS_READONLY, &h) == ESP_OK) {
+        uint8_t n = 0;
+        if (nvs_get_u8(h, "cnt", &n) == ESP_OK && n > 0) {
+            if (n > LM_MAX_BARCODES) n = LM_MAX_BARCODES;
+            size_t sz = (size_t)n * sizeof(lm_barcode_t);
+            if (nvs_get_blob(h, "list", tmp, &sz) == ESP_OK) {
+                cnt = n;
+            }
+        }
+        nvs_close(h);
+    }
+    if (cnt > max_items) cnt = max_items;
+    if (cnt > 0) memcpy(out, tmp, cnt * sizeof(lm_barcode_t));
+    return cnt;
+}
+
+static esp_err_t save_lm_barcodes_list(const lm_barcode_t *list, size_t cnt)
+{
+    if (cnt > LM_MAX_BARCODES) cnt = LM_MAX_BARCODES;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("ko2_lm_bc", NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    nvs_set_u8(h, "cnt", (uint8_t)cnt);
+    if (cnt > 0) nvs_set_blob(h, "list", list, cnt * sizeof(lm_barcode_t));
+    err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t wifi_manager_upsert_lm_barcode(const lm_barcode_t *item)
+{
+    if (!item || !item->code[0]) return ESP_ERR_INVALID_ARG;
+    lm_barcode_t list[LM_MAX_BARCODES];
+    size_t cnt = wifi_manager_get_lm_barcodes(list, LM_MAX_BARCODES);
+    for (size_t i = 0; i < cnt; i++) {
+        if (strcmp(list[i].code, item->code) == 0) {
+            list[i] = *item;
+            return save_lm_barcodes_list(list, cnt);
+        }
+    }
+    if (cnt >= LM_MAX_BARCODES) {
+        memmove(&list[0], &list[1], (LM_MAX_BARCODES - 1) * sizeof(lm_barcode_t));
+        cnt = LM_MAX_BARCODES - 1;
+    }
+    list[cnt++] = *item;
+    return save_lm_barcodes_list(list, cnt);
+}
+
+esp_err_t wifi_manager_delete_lm_barcode(const char *code)
+{
+    if (!code || !code[0]) return ESP_ERR_INVALID_ARG;
+    lm_barcode_t list[LM_MAX_BARCODES];
+    size_t cnt = wifi_manager_get_lm_barcodes(list, LM_MAX_BARCODES);
+    for (size_t i = 0; i < cnt; i++) {
+        if (strcmp(list[i].code, code) == 0) {
+            memmove(&list[i], &list[i + 1], (cnt - i - 1) * sizeof(lm_barcode_t));
+            cnt--;
+            return save_lm_barcodes_list(list, cnt);
+        }
+    }
+    return ESP_OK;
+}
+
+void wifi_manager_set_lm_presets_meta(const lm_preset_meta_t *meta, size_t count)
+{
+    if (!meta || count == 0) return;
+    if (count > LM_PRESET_META_MAX) count = LM_PRESET_META_MAX;
+    if (s_mux) xSemaphoreTake(s_mux, portMAX_DELAY);
+    memcpy(s_lm_pmeta, meta, count * sizeof(lm_preset_meta_t));
+    s_lm_pmeta_cnt = count;
+    if (s_mux) xSemaphoreGive(s_mux);
+}
+
+bool wifi_manager_pop_lm_scan(uint8_t *out_preset_idx, char *out_bean, size_t bean_len, char *out_code, size_t code_len)
+{
+    bool hit = false;
+    if (s_mux) xSemaphoreTake(s_mux, portMAX_DELAY);
+    if (s_lm_scan_pending) {
+        s_lm_scan_pending = false;
+        hit = true;
+        if (out_preset_idx) *out_preset_idx = s_lm_scan_preset;
+        if (out_bean && bean_len) snprintf(out_bean, bean_len, "%s", s_lm_scan_bean);
+        if (out_code && code_len) snprintf(out_code, code_len, "%s", s_lm_scan_code);
+    }
+    if (s_mux) xSemaphoreGive(s_mux);
+    return hit;
 }

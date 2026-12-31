@@ -11,7 +11,9 @@
 #include <time.h>
 
 #include "cJSON.h"
+#include "driver/jpeg_decode.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -19,6 +21,24 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
+
+/* Embedded 320x240 editorial espresso workflow step JPEGs */
+extern const uint8_t lm_step1_jpg_start[] asm("_binary_lm_step1_jpg_start");
+extern const uint8_t lm_step1_jpg_end[]   asm("_binary_lm_step1_jpg_end");
+extern const uint8_t lm_step2_jpg_start[] asm("_binary_lm_step2_jpg_start");
+extern const uint8_t lm_step2_jpg_end[]   asm("_binary_lm_step2_jpg_end");
+extern const uint8_t lm_step3_jpg_start[] asm("_binary_lm_step3_jpg_start");
+extern const uint8_t lm_step3_jpg_end[]   asm("_binary_lm_step3_jpg_end");
+extern const uint8_t lm_step4_jpg_start[] asm("_binary_lm_step4_jpg_start");
+extern const uint8_t lm_step4_jpg_end[]   asm("_binary_lm_step4_jpg_end");
+extern const uint8_t lm_step5_jpg_start[] asm("_binary_lm_step5_jpg_start");
+extern const uint8_t lm_step5_jpg_end[]   asm("_binary_lm_step5_jpg_end");
+extern const uint8_t lm_step6_jpg_start[] asm("_binary_lm_step6_jpg_start");
+extern const uint8_t lm_step6_jpg_end[]   asm("_binary_lm_step6_jpg_end");
+
+#define LM_GUIDE_W      320
+#define LM_GUIDE_H      240
+#define LM_GUIDE_STEPS  6
 
 static const char *TAG = "app_lm";
 
@@ -41,7 +61,10 @@ typedef enum {
     LM_TAB_STATUS = 0,
     LM_TAB_PRESETS,
     LM_TAB_SCHEDULE,
+    LM_TAB_GUIDE,
+    LM_TAB_HUE,
     LM_TAB_SETUP,
+    LM_TAB_COUNT
 } lm_tab_t;
 
 typedef struct {
@@ -131,6 +154,7 @@ static lv_style_t s_st_card;
 static lv_style_t s_st_btn;
 
 static lm_cfg_t s_cfg;
+static lm_hue_cfg_t s_hue;
 static lm_state_t s_st;
 static lm_diag_t s_diag;
 static lm_preset_t s_presets[LM_PRESET_COUNT];
@@ -140,21 +164,64 @@ static int s_active_preset = 1;
 static int s_edit_preset = 1;
 
 static volatile bool s_net_busy = false;
+static volatile bool s_hue_busy = false;
 static uint32_t s_state_gen = 0;
 static uint32_t s_prev_gen = 0xFFFFFFFFU;
 static uint32_t s_last_poll_ms = 0;
 static uint32_t s_write_holdoff_until_ms = 0;
 
-/* Manual barista stopwatch (works alongside auto brew detection) */
+/* Fast 25 FPS interpolated auto-shot timer + manual barista stopwatch */
 static bool s_sw_running = false;
 static uint32_t s_sw_start_ms = 0;
 static float s_sw_elapsed_s = 0.0f;
+static bool s_auto_brew_active = false;
+static uint32_t s_auto_brew_start_ms = 0;
+static float s_last_shot_final_s = 0.0f;
+static uint32_t s_last_shot_hold_until_ms = 0;
 static uint32_t s_bf_arm_ms = 0;
+
+/* Philips Hue thermal ramp runtime state */
+typedef struct {
+    uint8_t id;
+    char name[28];
+} hue_light_item_t;
+#define HUE_MAX_LIGHTS 8
+static hue_light_item_t s_hue_lights[HUE_MAX_LIGHTS];
+static size_t s_hue_light_cnt = 0;
+static char s_hue_msg[96] = "Enter Hue Bridge IP, press Bridge Link button, then tap PAIR";
+static float s_hue_last_prog = -1.0f;
+static bool s_hue_last_on = false;
+static uint32_t s_hue_last_push_ms = 0;
+static uint32_t s_heat_start_ms = 0;
+
+/* Workflow Guide runtime state */
+static int s_guide_step = 0;
+static uint16_t *s_guide_fb = NULL;
+static lv_obj_t *s_guide_canvas = NULL;
+static lv_obj_t *s_guide_title = NULL;
+static lv_obj_t *s_guide_badge = NULL;
+static lv_obj_t *s_guide_body = NULL;
+static lv_obj_t *s_guide_btns[LM_GUIDE_STEPS];
+
+/* Hue pane handles */
+static lv_obj_t *s_btn_hue_en = NULL;
+static lv_obj_t *s_ta_hue_ip = NULL;
+static lv_obj_t *s_lbl_hue_status = NULL;
+static lv_obj_t *s_btn_hue_curves[3];
+static lv_obj_t *s_lbl_hue_bri = NULL;
+static lv_obj_t *s_btn_hue_stby = NULL;
+static lv_obj_t *s_lbl_hue_light = NULL;
+static lv_obj_t *s_btn_hue_lights[HUE_MAX_LIGHTS];
+static lv_obj_t *s_kb_hue = NULL;
+
+/* Setup extra toggle */
+static lv_obj_t *s_btn_guide_en = NULL;
+static lv_obj_t *s_lbl_scan_hint = NULL;
 
 /* LVGL UI handles */
 static lm_tab_t s_tab = LM_TAB_STATUS;
 static lv_obj_t *s_pane_host = NULL;
-static lv_obj_t *s_btn_tabs[4];
+static lv_obj_t *s_btn_tabs[LM_TAB_COUNT];
 static lv_obj_t *s_dot_state = NULL;
 static lv_obj_t *s_lbl_state_pill = NULL;
 static lv_obj_t *s_lbl_model = NULL;
@@ -297,7 +364,12 @@ static void clear_pane_ptrs(void)
     s_btn_sc_en = s_lbl_sc_wake = s_lbl_sc_sleep = s_lbl_sc_stby = s_lbl_sc_msg = NULL;
     memset(s_btn_sc_days, 0, sizeof(s_btn_sc_days));
     memset(s_btn_modes, 0, sizeof(s_btn_modes));
-    s_ta_url = s_ta_tok = s_ta_pfx = s_lbl_set_msg = s_lbl_diag_box = s_kb_setup = NULL;
+    s_ta_url = s_ta_tok = s_ta_pfx = s_lbl_set_msg = s_lbl_diag_box = s_kb_setup = s_btn_guide_en = s_lbl_scan_hint = NULL;
+    s_guide_canvas = s_guide_title = s_guide_badge = s_guide_body = NULL;
+    memset(s_guide_btns, 0, sizeof(s_guide_btns));
+    s_btn_hue_en = s_ta_hue_ip = s_lbl_hue_status = s_lbl_hue_bri = s_btn_hue_stby = s_lbl_hue_light = s_kb_hue = NULL;
+    memset(s_btn_hue_curves, 0, sizeof(s_btn_hue_curves));
+    memset(s_btn_hue_lights, 0, sizeof(s_btn_hue_lights));
 }
 
 static void fmt_hm(uint16_t mins, char *out, size_t len)
@@ -376,6 +448,17 @@ static void load_presets_and_schedule(void)
     s_data_loaded = true;
 }
 
+static void sync_presets_meta_to_web(void)
+{
+    lm_preset_meta_t meta[LM_PRESET_COUNT];
+    for (int i = 0; i < LM_PRESET_COUNT; i++) {
+        snprintf(meta[i].name, sizeof(meta[i].name), "%s", s_presets[i].name);
+        meta[i].coffee_target_c = s_presets[i].coffee_target_c;
+        meta[i].steam_level = s_presets[i].steam_level;
+    }
+    wifi_manager_set_lm_presets_meta(meta, LM_PRESET_COUNT);
+}
+
 static void save_preset_nvs(int idx)
 {
     if (idx < 0 || idx >= LM_PRESET_COUNT) return;
@@ -406,9 +489,12 @@ static char *lm_http_req(const char *method, const char *url, const char *bearer
 {
     if (out_code) *out_code = -1;
     bool is_https = (strncasecmp(url, "https://", 8) == 0);
+    esp_http_client_method_t m = HTTP_METHOD_GET;
+    if (strcmp(method, "POST") == 0) m = HTTP_METHOD_POST;
+    else if (strcmp(method, "PUT") == 0) m = HTTP_METHOD_PUT;
     esp_http_client_config_t cfg = {
         .url = url,
-        .method = (strcmp(method, "POST") == 0) ? HTTP_METHOD_POST : HTTP_METHOD_GET,
+        .method = m,
         .timeout_ms = 5000,
         .buffer_size = 4096,
         .crt_bundle_attach = is_https ? esp_crt_bundle_attach : NULL,
@@ -1259,6 +1345,7 @@ static void on_p_save(lv_event_t *e)
         if (nm && nm[0]) snprintf(s_presets[s_edit_preset].name, sizeof(s_presets[s_edit_preset].name), "%s", nm);
     }
     save_preset_nvs(s_edit_preset);
+    sync_presets_meta_to_web();
     refresh_preset_editor();
     if (also_apply) {
         s_active_preset = s_edit_preset;
@@ -1730,9 +1817,18 @@ static void build_presets_pane(lv_obj_t *pane)
 
     s_lbl_p_msg = lv_label_create(right);
     lv_obj_set_pos(s_lbl_p_msg, 0, y + 54);
+    lv_obj_set_width(s_lbl_p_msg, 578);
     lv_obj_set_style_text_color(s_lbl_p_msg, lv_color_hex(LM_EMERALD), LV_PART_MAIN);
     lv_obj_set_style_text_font(s_lbl_p_msg, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_label_set_text(s_lbl_p_msg, "Presets persist permanently in ESP32 NVS across reboots.");
+    wifi_mgr_status_t ws = { 0 };
+    wifi_manager_get_status(&ws);
+    lm_barcode_t bcs[LM_MAX_BARCODES];
+    size_t bc_cnt = wifi_manager_get_lm_barcodes(bcs, LM_MAX_BARCODES);
+    char pm[128];
+    snprintf(pm, sizeof(pm), "Phone Barcode Scanner: http://%s/coffee-scan  (%u bags mapped)",
+             ws.ip_str[0] ? ws.ip_str : "<ESP-IP>", (unsigned)bc_cnt);
+    lv_label_set_text(s_lbl_p_msg, pm);
+    s_lbl_scan_hint = s_lbl_p_msg;
 
     s_kb_preset = lv_keyboard_create(right);
     lv_obj_set_size(s_kb_preset, 580, 210);
@@ -1741,6 +1837,626 @@ static void build_presets_pane(lv_obj_t *pane)
     lv_obj_add_event_cb(s_kb_preset, on_kb_hide, LV_EVENT_ALL, NULL);
 
     refresh_preset_editor();
+}
+
+/* -------------------- Illustrated 6-Step Barista Workflow Guide -------------------- */
+
+typedef struct {
+    const char *title;
+    const char *badge;
+    const char *steps;
+    const uint8_t *jpg_start;
+    const uint8_t *jpg_end;
+} lm_guide_step_t;
+
+static void get_guide_step_info(int idx, lm_guide_step_t *out)
+{
+    static const char *TITLES[LM_GUIDE_STEPS] = {
+        "1. PREHEAT & GROUP FLUSH",
+        "2. WEIGH & GRIND FRESH BEANS",
+        "3. WDT DISTRIBUTE & LEVEL TAMP",
+        "4. LOCK IN & PULL ESPRESSO",
+        "5. STEAM SILKY MICROFOAM",
+        "6. POUR, FLUSH & WIPE CLEAN",
+    };
+    static const char *BADGES[LM_GUIDE_STEPS] = {
+        "MACHINE: READY  |  2s FLUSH",
+        "GRINDER: 18.0g IN  |  FINE ESPRESSO",
+        "PUCK PREP: FLAT & EVEN  |  ~15 kg",
+        "TARGET: 36.0g OUT IN 27-31 s",
+        "STEAM: 1-2s PURGE  |  ROLL TO 60°C",
+        "CARE: KNOCK, 2s FLUSH & WIPE",
+    };
+    static const char *BODIES[LM_GUIDE_STEPS] = {
+        "• Confirm Coffee Boiler shows READY (e.g. 93.5°C) and Water Tank is OK.\n\n"
+        "• Keep the portafilter locked in during warm-up so metal stays hot.\n\n"
+        "• Pull a quick 2-second blank flush to stabilize group temperature & clear old oils.",
+
+        "• Scan the coffee bag barcode on your phone (/coffee-scan) to auto-set the preset.\n\n"
+        "• Weigh 18.0 g of beans on your scale; verify grinder dial (finer = slower shot, coarser = faster).\n\n"
+        "• Grind directly into a clean, dry 18 g basket (single-dose & tap chute for zero retention).",
+
+        "• Stir the grounds thoroughly with your WDT needle tool from bottom to top to break clumps.\n\n"
+        "• Give one gentle vertical tap on the tamping mat to settle the coffee bed evenly.\n\n"
+        "• Tamp straight down until the puck stops compressing — keep your elbow vertical & level!",
+
+        "• Wipe stray grounds off the basket rim and lock the portafilter firmly into the group head.\n\n"
+        "• Place a preheated cup on your scale, tare to 0.0 g, and slide the brew paddle left.\n\n"
+        "• Watch the live Shot Timer: aim for 1:2 ratio (36 g out) in 27–31 s (Sweet Spot!).",
+
+        "• Pour cold milk just below the pitcher spout; open steam wand 1 s to purge condensation.\n\n"
+        "• Submerge tip 2 mm below surface off-center: stretch (gentle paper-tearing hiss) for 3–5 s.\n\n"
+        "• Dip slightly deeper to spin a glossy vortex until pitcher feels hot (~60°C); wipe & purge wand!",
+
+        "• Swirl pitcher & espresso cup, pour smoothly from center to create creamy microfoam latte art.\n\n"
+        "• Unlock portafilter, knock out the spent puck, and run a 2-second group flush to rinse the screen.\n\n"
+        "• Wipe basket dry, lock portafilter back in, and run Backflush at the end of your session.",
+    };
+    const uint8_t *starts[LM_GUIDE_STEPS] = {
+        lm_step1_jpg_start, lm_step2_jpg_start, lm_step3_jpg_start,
+        lm_step4_jpg_start, lm_step5_jpg_start, lm_step6_jpg_start,
+    };
+    const uint8_t *ends[LM_GUIDE_STEPS] = {
+        lm_step1_jpg_end, lm_step2_jpg_end, lm_step3_jpg_end,
+        lm_step4_jpg_end, lm_step5_jpg_end, lm_step6_jpg_end,
+    };
+    if (idx < 0) idx = 0;
+    if (idx >= LM_GUIDE_STEPS) idx = LM_GUIDE_STEPS - 1;
+    out->title = TITLES[idx];
+    out->badge = BADGES[idx];
+    out->steps = BODIES[idx];
+    out->jpg_start = starts[idx];
+    out->jpg_end = ends[idx];
+}
+
+static bool decode_guide_step_jpg(int idx, uint16_t *dst_fb)
+{
+    if (!dst_fb) return false;
+    lm_guide_step_t info;
+    get_guide_step_info(idx, &info);
+    size_t jsz = (size_t)(info.jpg_end - info.jpg_start);
+    if (jsz < 64) return false;
+
+    jpeg_decoder_handle_t dec = NULL;
+    jpeg_decode_engine_cfg_t ecfg = { .intr_priority = 0, .timeout_ms = 250 };
+    if (jpeg_new_decoder_engine(&ecfg, &dec) != ESP_OK) return false;
+
+    size_t in_cap = 0, out_cap = 0;
+    jpeg_decode_memory_alloc_cfg_t tx = { .buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER };
+    jpeg_decode_memory_alloc_cfg_t rx = { .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER };
+    uint8_t *jin = (uint8_t *)jpeg_alloc_decoder_mem(jsz + 64, &tx, &in_cap);
+    if (!jin) { jpeg_del_decoder_engine(dec); return false; }
+    memcpy(jin, info.jpg_start, jsz);
+
+    jpeg_decode_picture_info_t pi = { 0 };
+    if (jpeg_decoder_get_info(jin, (uint32_t)jsz, &pi) != ESP_OK || pi.width == 0) {
+        free(jin);
+        jpeg_del_decoder_engine(dec);
+        return false;
+    }
+    uint32_t aw = (pi.width + 15U) & ~15U;
+    uint32_t ah = (pi.height + 15U) & ~15U;
+    uint8_t *jout = (uint8_t *)jpeg_alloc_decoder_mem((size_t)aw * (size_t)ah * 2U, &rx, &out_cap);
+    if (!jout) {
+        free(jin);
+        jpeg_del_decoder_engine(dec);
+        return false;
+    }
+    jpeg_decode_cfg_t dcfg = {
+        .output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
+        .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,
+        .conv_std = JPEG_YUV_RGB_CONV_STD_BT601,
+    };
+    uint32_t out_sz = 0;
+    bool ok = (jpeg_decoder_process(dec, &dcfg, jin, (uint32_t)jsz, jout, (uint32_t)out_cap, &out_sz) == ESP_OK);
+    free(jin);
+    jpeg_del_decoder_engine(dec);
+    if (ok && aw == LM_GUIDE_W && ah == LM_GUIDE_H) {
+        memcpy(dst_fb, jout, LM_GUIDE_W * LM_GUIDE_H * sizeof(uint16_t));
+    }
+    free(jout);
+    return ok;
+}
+
+static void refresh_guide_pane(void)
+{
+    lm_guide_step_t info;
+    get_guide_step_info(s_guide_step, &info);
+    if (s_guide_fb && decode_guide_step_jpg(s_guide_step, s_guide_fb) && s_guide_canvas) {
+        lv_obj_invalidate(s_guide_canvas);
+    }
+    if (s_guide_title) lv_label_set_text(s_guide_title, info.title);
+    if (s_guide_badge) lv_label_set_text(s_guide_badge, info.badge);
+    if (s_guide_body)  lv_label_set_text(s_guide_body, info.steps);
+    for (int i = 0; i < LM_GUIDE_STEPS; i++) {
+        if (!s_guide_btns[i]) continue;
+        bool act = (i == s_guide_step);
+        lv_obj_set_style_bg_color(s_guide_btns[i], lv_color_hex(act ? LM_GOLD : LM_CARD_ALT), LV_PART_MAIN);
+        lv_obj_set_style_text_color(lv_obj_get_child(s_guide_btns[i], 0), lv_color_hex(act ? LM_BG : LM_IVORY), LV_PART_MAIN);
+    }
+}
+
+static void update_guide_tab_visibility(void)
+{
+    if (!s_btn_tabs[LM_TAB_GUIDE]) return;
+    if (s_hue.guide_enabled) lv_obj_remove_flag(s_btn_tabs[LM_TAB_GUIDE], LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_btn_tabs[LM_TAB_GUIDE], LV_OBJ_FLAG_HIDDEN);
+}
+
+static void on_guide_nav(lv_event_t *e)
+{
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+    s_guide_step = (s_guide_step + LM_GUIDE_STEPS + delta) % LM_GUIDE_STEPS;
+    refresh_guide_pane();
+}
+static void on_guide_jump(lv_event_t *e)
+{
+    s_guide_step = (int)(intptr_t)lv_event_get_user_data(e);
+    refresh_guide_pane();
+}
+static void on_guide_disable(lv_event_t *e)
+{
+    (void)e;
+    s_hue.guide_enabled = false;
+    wifi_manager_set_lm_hue_cfg(&s_hue);
+    update_guide_tab_visibility();
+    switch_tab(LM_TAB_STATUS);
+}
+
+static void build_guide_pane(lv_obj_t *pane)
+{
+    lv_obj_t *card = make_card(pane, 8, 4, 1008, 472);
+    lv_obj_set_style_pad_all(card, 18, LV_PART_MAIN);
+
+    /* Left: Framed 320x240 Editorial Espresso Step Photo + Nav */
+    lv_obj_t *frame = make_card(card, 0, 0, 344, 264);
+    lv_obj_set_style_bg_color(frame, lv_color_hex(LM_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_color(frame, lv_color_hex(LM_GOLD), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(frame, 10, LV_PART_MAIN);
+
+    if (!s_guide_fb) {
+        s_guide_fb = heap_caps_calloc(LM_GUIDE_W * LM_GUIDE_H, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    s_guide_canvas = lv_canvas_create(frame);
+    lv_obj_set_size(s_guide_canvas, LM_GUIDE_W, LM_GUIDE_H);
+    lv_obj_center(s_guide_canvas);
+    if (s_guide_fb) {
+        lv_canvas_set_buffer(s_guide_canvas, s_guide_fb, LM_GUIDE_W, LM_GUIDE_H, LV_COLOR_FORMAT_RGB565);
+    }
+
+    /* 6 Quick-Jump Step Pills */
+    for (int i = 0; i < LM_GUIDE_STEPS; i++) {
+        char nb[4];
+        snprintf(nb, sizeof(nb), "%d", i + 1);
+        s_guide_btns[i] = make_btn(card, nb, 50, 44, LM_CARD_ALT, LM_GOLD, LM_IVORY,
+                                   &lv_font_montserrat_16, on_guide_jump, (void *)(intptr_t)i);
+        lv_obj_set_pos(s_guide_btns[i], i * 58, 282);
+    }
+
+    lv_obj_t *bprev = make_btn(card, LV_SYMBOL_LEFT "  PREV STEP", 164, 52, LM_CARD_ALT, LM_BORDER, LM_IVORY,
+                               &lv_font_montserrat_14, on_guide_nav, (void *)(intptr_t)-1);
+    lv_obj_set_pos(bprev, 0, 342);
+    lv_obj_t *bnext = make_btn(card, "NEXT STEP  " LV_SYMBOL_RIGHT, 168, 52, LM_GOLD, LM_GOLD, LM_BG,
+                               &lv_font_montserrat_14, on_guide_nav, (void *)(intptr_t)1);
+    lv_obj_set_pos(bnext, 176, 342);
+
+    /* Right: Detailed Machine + Grinder Instructions */
+    lv_obj_t *rc = make_card(card, 366, 0, 606, 394);
+    lv_obj_set_style_bg_color(rc, lv_color_hex(LM_BG), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(rc, 20, LV_PART_MAIN);
+
+    s_guide_title = lv_label_create(rc);
+    lv_obj_set_pos(s_guide_title, 0, 0);
+    lv_obj_set_style_text_color(s_guide_title, lv_color_hex(LM_GOLD), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_guide_title, &lv_font_montserrat_22, LV_PART_MAIN);
+
+    s_guide_badge = lv_label_create(rc);
+    lv_obj_set_pos(s_guide_badge, 0, 34);
+    lv_obj_set_style_text_color(s_guide_badge, lv_color_hex(LM_EMERALD), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_guide_badge, &lv_font_montserrat_14, LV_PART_MAIN);
+
+    s_guide_body = lv_label_create(rc);
+    lv_obj_set_pos(s_guide_body, 0, 74);
+    lv_obj_set_width(s_guide_body, 560);
+    lv_label_set_long_mode(s_guide_body, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(s_guide_body, lv_color_hex(LM_IVORY), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_guide_body, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_line_space(s_guide_body, 7, LV_PART_MAIN);
+
+    lv_obj_t *bh = make_btn(card, "DEACTIVATE WORKFLOW GUIDE (RE-ENABLE IN SETUP)", 420, 36,
+                            LM_CARD_ALT, LM_ROSSO, LM_MUTED, &lv_font_montserrat_12, on_guide_disable, NULL);
+    lv_obj_set_pos(bh, 552, 404);
+
+    refresh_guide_pane();
+}
+
+/* -------------------- Philips Hue Thermal Ramp Engine & Pane -------------------- */
+
+typedef enum {
+    HUE_OP_THERMAL = 0,
+    HUE_OP_PAIR,
+    HUE_OP_SCAN,
+    HUE_OP_TEST_RAMP,
+} hue_op_t;
+
+typedef struct {
+    hue_op_t op;
+    lm_hue_cfg_t cfg;
+    bool turn_on;
+    float prog;          /* 0.0 (cold) .. 1.0 (at brew temp) */
+    uint16_t trans_ds;   /* Philips Hue transitiontime in deciseconds (10 = 1s) */
+} hue_cmd_t;
+
+static void build_hue_state_json(const lm_hue_cfg_t *cfg, bool turn_on, float prog, uint16_t trans_ds,
+                                 char *out, size_t out_len)
+{
+    if (!turn_on) {
+        snprintf(out, out_len, "{\"on\":false,\"transitiontime\":%u}", (unsigned)trans_ds);
+        return;
+    }
+    if (prog < 0.0f) prog = 0.0f;
+    if (prog > 1.0f) prog = 1.0f;
+    int bri = (int)roundf((float)cfg->min_bri + prog * (float)(cfg->max_bri - cfg->min_bri));
+    if (bri < 1) bri = 1;
+    if (bri > 254) bri = 254;
+
+    if (cfg->curve == 2) {
+        /* Warm White CT Kelvin ramp: 2000K (ct=500) -> 4200K (ct=238) */
+        int ct = (int)roundf(500.0f - prog * 262.0f);
+        snprintf(out, out_len, "{\"on\":true,\"bri\":%d,\"ct\":%d,\"transitiontime\":%u}",
+                 bri, ct, (unsigned)trans_ds);
+    } else if (cfg->curve == 1) {
+        /* Fiery Hearth: Deep Red (hue=0, sat=254) -> Warm Orange (hue=6500, sat=220) -> Warm White (hue=8500, sat=60) */
+        int hue, sat;
+        if (prog < 0.7f) {
+            float u = prog / 0.7f;
+            hue = (int)(u * 6500.0f);
+            sat = (int)(254.0f - u * 34.0f);
+        } else {
+            float u = (prog - 0.7f) / 0.3f;
+            hue = (int)(6500.0f + u * 2000.0f);
+            sat = (int)(220.0f - u * 165.0f);
+        }
+        snprintf(out, out_len, "{\"on\":true,\"bri\":%d,\"hue\":%d,\"sat\":%d,\"transitiontime\":%u}",
+                 bri, hue, sat, (unsigned)trans_ds);
+    } else {
+        /* Espresso Dawn (default): Cold Blue (46000) -> Amber/Gold (8500) -> Ready Soft Gold/Emerald Glow (10500/24000) */
+        int hue, sat;
+        if (prog < 0.85f) {
+            float u = prog / 0.85f;
+            /* Sweep smoothly through Indigo -> Crimson -> Warm Amber -> Golden Crema */
+            float h = 46000.0f + u * (65535.0f - 46000.0f + 8800.0f);
+            if (h >= 65535.0f) h -= 65535.0f;
+            hue = (int)h;
+            sat = (int)(240.0f - u * 70.0f);
+        } else {
+            float u = (prog - 0.85f) / 0.15f;
+            hue = (int)(8800.0f + u * 3200.0f);
+            sat = (int)(170.0f - u * 90.0f);
+        }
+        snprintf(out, out_len, "{\"on\":true,\"bri\":%d,\"hue\":%d,\"sat\":%d,\"transitiontime\":%u}",
+                 bri, hue, sat, (unsigned)trans_ds);
+    }
+}
+
+static void hue_worker_task(void *arg)
+{
+    hue_cmd_t *hc = (hue_cmd_t *)arg;
+    char url[224], body[160];
+    int code = 0;
+
+    if (hc->op == HUE_OP_PAIR) {
+        snprintf(url, sizeof(url), "http://%s/api", hc->cfg.bridge_ip);
+        char *r = lm_http_req("POST", url, NULL, "{\"devicetype\":\"ko2_studio#lm\"}", &code, 1024);
+        ensure_mux();
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        if (r && code == 200) {
+            cJSON *arr = cJSON_Parse(r);
+            cJSON *it = (cJSON_IsArray(arr) && cJSON_GetArraySize(arr) > 0) ? cJSON_GetArrayItem(arr, 0) : NULL;
+            cJSON *suc = it ? cJSON_GetObjectItem(it, "success") : NULL;
+            cJSON *usr = suc ? cJSON_GetObjectItem(suc, "username") : NULL;
+            cJSON *err = it ? cJSON_GetObjectItem(it, "error") : NULL;
+            cJSON *dsc = err ? cJSON_GetObjectItem(err, "description") : NULL;
+            if (cJSON_IsString(usr) && usr->valuestring[0]) {
+                snprintf(s_hue.api_user, sizeof(s_hue.api_user), "%s", usr->valuestring);
+                snprintf(s_hue.bridge_ip, sizeof(s_hue.bridge_ip), "%s", hc->cfg.bridge_ip);
+                wifi_manager_set_lm_hue_cfg(&s_hue);
+                snprintf(s_hue_msg, sizeof(s_hue_msg), "Paired! Tap SCAN LIGHTS to pick your Hue lamp.");
+            } else if (cJSON_IsString(dsc)) {
+                snprintf(s_hue_msg, sizeof(s_hue_msg), "Hue Bridge: %.72s (press round Link button first!)", dsc->valuestring);
+            } else {
+                snprintf(s_hue_msg, sizeof(s_hue_msg), "Hue pair unexpected reply (HTTP %d)", code);
+            }
+            cJSON_Delete(arr);
+        } else {
+            snprintf(s_hue_msg, sizeof(s_hue_msg), "Cannot reach Hue Bridge at %.32s (HTTP %d)", hc->cfg.bridge_ip, code);
+        }
+        s_state_gen++;
+        xSemaphoreGive(s_mux);
+        free(r);
+    } else if (hc->op == HUE_OP_SCAN) {
+        snprintf(url, sizeof(url), "http://%s/api/%s/lights", hc->cfg.bridge_ip, hc->cfg.api_user);
+        char *r = lm_http_req("GET", url, NULL, NULL, &code, 16384);
+        ensure_mux();
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        if (r && code == 200) {
+            cJSON *j = cJSON_Parse(r);
+            if (cJSON_IsObject(j)) {
+                s_hue_light_cnt = 0;
+                cJSON *child = NULL;
+                cJSON_ArrayForEach(child, j) {
+                    if (s_hue_light_cnt >= HUE_MAX_LIGHTS) break;
+                    int lid = atoi(child->string ? child->string : "0");
+                    cJSON *nm = cJSON_GetObjectItem(child, "name");
+                    if (lid > 0 && lid <= 64 && cJSON_IsString(nm)) {
+                        s_hue_lights[s_hue_light_cnt].id = (uint8_t)lid;
+                        snprintf(s_hue_lights[s_hue_light_cnt].name, sizeof(s_hue_lights[s_hue_light_cnt].name), "%s", nm->valuestring);
+                        s_hue_light_cnt++;
+                    }
+                }
+                snprintf(s_hue_msg, sizeof(s_hue_msg), "Found %u Hue light(s) — tap one below to select!", (unsigned)s_hue_light_cnt);
+            } else {
+                snprintf(s_hue_msg, sizeof(s_hue_msg), "Hue scan error — check IP & pair first");
+            }
+            cJSON_Delete(j);
+        } else {
+            snprintf(s_hue_msg, sizeof(s_hue_msg), "Hue scan failed (HTTP %d)", code);
+        }
+        s_state_gen++;
+        xSemaphoreGive(s_mux);
+        free(r);
+    } else if (hc->op == HUE_OP_TEST_RAMP) {
+        snprintf(url, sizeof(url), "http://%s/api/%s/lights/%u/state",
+                 hc->cfg.bridge_ip, hc->cfg.api_user, (unsigned)hc->cfg.light_id);
+        for (int step = 0; step <= 4; step++) {
+            float p = (float)step * 0.25f;
+            build_hue_state_json(&hc->cfg, true, p, 12, body, sizeof(body));
+            char *r = lm_http_req("PUT", url, NULL, body, &code, 256);
+            free(r);
+            vTaskDelay(pdMS_TO_TICKS(1300));
+        }
+        ensure_mux();
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        if (code == 200) {
+            snprintf(s_hue_msg, sizeof(s_hue_msg), "Thermal ramp preview complete on Light #%u!", (unsigned)hc->cfg.light_id);
+        } else {
+            snprintf(s_hue_msg, sizeof(s_hue_msg), "Hue PUT failed (HTTP %d)", code);
+        }
+        s_state_gen++;
+        xSemaphoreGive(s_mux);
+    } else {
+        snprintf(url, sizeof(url), "http://%s/api/%s/lights/%u/state",
+                 hc->cfg.bridge_ip, hc->cfg.api_user, (unsigned)hc->cfg.light_id);
+        build_hue_state_json(&hc->cfg, hc->turn_on, hc->prog, hc->trans_ds, body, sizeof(body));
+        char *r = lm_http_req("PUT", url, NULL, body, &code, 256);
+        free(r);
+    }
+
+    free(hc);
+    s_hue_busy = false;
+    vTaskDelete(NULL);
+}
+
+static void dispatch_hue(const hue_cmd_t *cmd)
+{
+    if (!cmd || s_hue_busy || !wifi_manager_is_connected()) return;
+    hue_cmd_t *copy = calloc(1, sizeof(hue_cmd_t));
+    if (!copy) return;
+    *copy = *cmd;
+    s_hue_busy = true;
+    if (xTaskCreate(hue_worker_task, "lm_hue", 6144, copy, 3, NULL) != pdTRUE) {
+        free(copy);
+        s_hue_busy = false;
+    }
+}
+
+static void refresh_hue_pane(void)
+{
+    if (s_btn_hue_en) {
+        lv_label_set_text(lv_obj_get_child(s_btn_hue_en, 0), s_hue.enabled ? "HUE THERMAL RAMP: ON" : "HUE THERMAL RAMP: OFF");
+        lv_obj_set_style_bg_color(s_btn_hue_en, lv_color_hex(s_hue.enabled ? LM_EMERALD : LM_CARD_ALT), LV_PART_MAIN);
+        lv_obj_set_style_text_color(lv_obj_get_child(s_btn_hue_en, 0), lv_color_hex(s_hue.enabled ? LM_BG : LM_IVORY), LV_PART_MAIN);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!s_btn_hue_curves[i]) continue;
+        bool act = (s_hue.curve == (uint8_t)i);
+        lv_obj_set_style_bg_color(s_btn_hue_curves[i], lv_color_hex(act ? LM_GOLD : LM_CARD_ALT), LV_PART_MAIN);
+        lv_obj_set_style_text_color(lv_obj_get_child(s_btn_hue_curves[i], 0), lv_color_hex(act ? LM_BG : LM_IVORY), LV_PART_MAIN);
+    }
+    if (s_lbl_hue_bri) {
+        char bb[48];
+        snprintf(bb, sizeof(bb), "MIN: %u%%   ->   MAX: %u%%",
+                 (unsigned)((s_hue.min_bri * 100U) / 254U), (unsigned)((s_hue.max_bri * 100U) / 254U));
+        lv_label_set_text(s_lbl_hue_bri, bb);
+    }
+    if (s_btn_hue_stby) {
+        lv_label_set_text(lv_obj_get_child(s_btn_hue_stby, 0), s_hue.off_on_standby ? "STANDBY OFF: YES" : "STANDBY OFF: NO");
+        lv_obj_set_style_border_color(s_btn_hue_stby, lv_color_hex(s_hue.off_on_standby ? LM_GOLD : LM_BORDER), LV_PART_MAIN);
+    }
+    if (s_lbl_hue_light) {
+        char lb[64];
+        snprintf(lb, sizeof(lb), "TARGET LIGHT: #%u — %s  (%s)",
+                 (unsigned)s_hue.light_id, s_hue.light_name[0] ? s_hue.light_name : "Unnamed",
+                 s_hue.api_user[0] ? "PAIRED" : "NOT PAIRED");
+        lv_label_set_text(s_lbl_hue_light, lb);
+    }
+    for (int i = 0; i < HUE_MAX_LIGHTS; i++) {
+        if (!s_btn_hue_lights[i]) continue;
+        if ((size_t)i < s_hue_light_cnt) {
+            char lt[40];
+            snprintf(lt, sizeof(lt), "#%u %.18s", (unsigned)s_hue_lights[i].id, s_hue_lights[i].name);
+            lv_label_set_text(lv_obj_get_child(s_btn_hue_lights[i], 0), lt);
+            bool sel = (s_hue.light_id == s_hue_lights[i].id);
+            lv_obj_set_style_bg_color(s_btn_hue_lights[i], lv_color_hex(sel ? LM_GOLD : LM_CARD_ALT), LV_PART_MAIN);
+            lv_obj_set_style_text_color(lv_obj_get_child(s_btn_hue_lights[i], 0), lv_color_hex(sel ? LM_BG : LM_IVORY), LV_PART_MAIN);
+            lv_obj_remove_flag(s_btn_hue_lights[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_btn_hue_lights[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (s_lbl_hue_status) lv_label_set_text(s_lbl_hue_status, s_hue_msg);
+}
+
+static void on_hue_ta_focus(lv_event_t *e)
+{
+    if (s_kb_hue) { lv_keyboard_set_textarea(s_kb_hue, lv_event_get_target(e)); lv_obj_remove_flag(s_kb_hue, LV_OBJ_FLAG_HIDDEN); }
+}
+static void on_hue_toggle(lv_event_t *e) { (void)e; s_hue.enabled = !s_hue.enabled; wifi_manager_set_lm_hue_cfg(&s_hue); s_hue_last_prog = -1.0f; refresh_hue_pane(); }
+static void on_hue_curve(lv_event_t *e)  { s_hue.curve = (uint8_t)(intptr_t)lv_event_get_user_data(e); wifi_manager_set_lm_hue_cfg(&s_hue); s_hue_last_prog = -1.0f; refresh_hue_pane(); }
+static void on_hue_stby(lv_event_t *e)   { (void)e; s_hue.off_on_standby = !s_hue.off_on_standby; wifi_manager_set_lm_hue_cfg(&s_hue); refresh_hue_pane(); }
+static void on_hue_bri(lv_event_t *e)
+{
+    int code = (int)(intptr_t)lv_event_get_user_data(e);
+    if (code == -1) s_hue.min_bri = (s_hue.min_bri > 25) ? (uint8_t)(s_hue.min_bri - 15) : 10;
+    else if (code == 1) s_hue.min_bri = (s_hue.min_bri + 15 < s_hue.max_bri) ? (uint8_t)(s_hue.min_bri + 15) : (uint8_t)(s_hue.max_bri - 15);
+    else if (code == -2) s_hue.max_bri = (s_hue.max_bri > s_hue.min_bri + 30) ? (uint8_t)(s_hue.max_bri - 20) : (uint8_t)(s_hue.min_bri + 20);
+    else if (code == 2) s_hue.max_bri = (s_hue.max_bri < 234) ? (uint8_t)(s_hue.max_bri + 20) : 254;
+    wifi_manager_set_lm_hue_cfg(&s_hue);
+    refresh_hue_pane();
+}
+static void on_hue_light_step(lv_event_t *e)
+{
+    int d = (int)(intptr_t)lv_event_get_user_data(e);
+    int nid = (int)s_hue.light_id + d;
+    if (nid < 1) nid = 1;
+    if (nid > 64) nid = 64;
+    s_hue.light_id = (uint8_t)nid;
+    snprintf(s_hue.light_name, sizeof(s_hue.light_name), "Light %d", nid);
+    wifi_manager_set_lm_hue_cfg(&s_hue);
+    refresh_hue_pane();
+}
+static void on_hue_pick_light(lv_event_t *e)
+{
+    size_t idx = (size_t)(intptr_t)lv_event_get_user_data(e);
+    if (idx < s_hue_light_cnt) {
+        s_hue.light_id = s_hue_lights[idx].id;
+        snprintf(s_hue.light_name, sizeof(s_hue.light_name), "%s", s_hue_lights[idx].name);
+        wifi_manager_set_lm_hue_cfg(&s_hue);
+        refresh_hue_pane();
+    }
+}
+static void on_hue_action(lv_event_t *e)
+{
+    hue_op_t op = (hue_op_t)(intptr_t)lv_event_get_user_data(e);
+    if (s_kb_hue) lv_obj_add_flag(s_kb_hue, LV_OBJ_FLAG_HIDDEN);
+    if (s_ta_hue_ip) snprintf(s_hue.bridge_ip, sizeof(s_hue.bridge_ip), "%s", lv_textarea_get_text(s_ta_hue_ip));
+    wifi_manager_set_lm_hue_cfg(&s_hue);
+    hue_cmd_t c = { .op = op, .cfg = s_hue };
+    if (op == HUE_OP_PAIR) snprintf(s_hue_msg, sizeof(s_hue_msg), "Pairing with Hue Bridge at %.32s...", s_hue.bridge_ip);
+    else if (op == HUE_OP_SCAN) snprintf(s_hue_msg, sizeof(s_hue_msg), "Scanning lights on Hue Bridge...");
+    else if (op == HUE_OP_TEST_RAMP) snprintf(s_hue_msg, sizeof(s_hue_msg), "Previewing thermal ramp (cold -> ready) on Light #%u...", (unsigned)s_hue.light_id);
+    refresh_hue_pane();
+    dispatch_hue(&c);
+}
+
+static void build_hue_pane(lv_obj_t *pane)
+{
+    lv_obj_t *card = make_card(pane, 8, 4, 1008, 472);
+    lv_obj_set_style_pad_all(card, 16, LV_PART_MAIN);
+
+    lv_obj_t *h = lv_label_create(card);
+    lv_label_set_text(h, "PHILIPS HUE THERMAL RAMP  //  BRIGHTNESS & COLOR FOLLOW BOILER TEMP");
+    lv_obj_set_pos(h, 0, 0);
+    lv_obj_set_style_text_color(h, lv_color_hex(LM_GOLD), LV_PART_MAIN);
+    lv_obj_set_style_text_font(h, &lv_font_montserrat_16, LV_PART_MAIN);
+
+    s_btn_hue_en = make_btn(card, "HUE THERMAL RAMP: OFF", 260, 42, LM_CARD_ALT, LM_GOLD, LM_IVORY,
+                            &lv_font_montserrat_14, on_hue_toggle, NULL);
+    lv_obj_set_pos(s_btn_hue_en, 0, 32);
+
+    s_btn_hue_stby = make_btn(card, "STANDBY OFF: YES", 190, 42, LM_CARD_ALT, LM_GOLD, LM_IVORY,
+                              &lv_font_montserrat_12, on_hue_stby, NULL);
+    lv_obj_set_pos(s_btn_hue_stby, 274, 32);
+
+    lv_obj_t *bt = make_btn(card, LV_SYMBOL_PLAY " TEST RAMP (0->100%)", 230, 42, LM_GOLD, LM_GOLD, LM_BG,
+                            &lv_font_montserrat_12, on_hue_action, (void *)(intptr_t)HUE_OP_TEST_RAMP);
+    lv_obj_set_pos(bt, 478, 32);
+
+    /* Bridge IP + Pair + Scan */
+    lv_obj_t *l1 = lv_label_create(card);
+    lv_label_set_text(l1, "Philips Hue Bridge IP (press round Link button on Bridge before tapping PAIR)");
+    lv_obj_set_pos(l1, 0, 86);
+    lv_obj_set_style_text_color(l1, lv_color_hex(LM_MUTED), LV_PART_MAIN);
+    lv_obj_set_style_text_font(l1, &lv_font_montserrat_12, LV_PART_MAIN);
+
+    s_ta_hue_ip = lv_textarea_create(card);
+    lv_textarea_set_one_line(s_ta_hue_ip, true);
+    lv_obj_set_pos(s_ta_hue_ip, 0, 104);
+    lv_obj_set_size(s_ta_hue_ip, 360, 40);
+    lv_textarea_set_text(s_ta_hue_ip, s_hue.bridge_ip);
+    lv_obj_add_event_cb(s_ta_hue_ip, on_hue_ta_focus, LV_EVENT_FOCUSED, NULL);
+
+    lv_obj_t *bp = make_btn(card, "1. PAIR HUE BRIDGE", 196, 40, LM_CARD_ALT, LM_EMERALD, LM_EMERALD,
+                            &lv_font_montserrat_12, on_hue_action, (void *)(intptr_t)HUE_OP_PAIR);
+    lv_obj_set_pos(bp, 374, 104);
+
+    lv_obj_t *bs = make_btn(card, "2. SCAN LIGHTS", 180, 40, LM_CARD_ALT, LM_STEAM_COL, LM_STEAM_COL,
+                            &lv_font_montserrat_12, on_hue_action, (void *)(intptr_t)HUE_OP_SCAN);
+    lv_obj_set_pos(bs, 584, 104);
+
+    lv_obj_t *bm = make_btn(card, "ID -", 68, 40, LM_CARD_ALT, LM_BORDER, LM_IVORY,
+                            &lv_font_montserrat_12, on_hue_light_step, (void *)(intptr_t)-1);
+    lv_obj_set_pos(bm, 778, 104);
+    lv_obj_t *bpl = make_btn(card, "ID +", 68, 40, LM_CARD_ALT, LM_GOLD, LM_GOLD,
+                             &lv_font_montserrat_12, on_hue_light_step, (void *)(intptr_t)1);
+    lv_obj_set_pos(bpl, 856, 104);
+
+    /* Color Curve Picker */
+    lv_obj_t *lc = lv_label_create(card);
+    lv_label_set_text(lc, "THERMAL COLOR & INTENSITY CURVE");
+    lv_obj_set_pos(lc, 0, 158);
+    lv_obj_set_style_text_color(lc, lv_color_hex(LM_MUTED), LV_PART_MAIN);
+    lv_obj_set_style_text_font(lc, &lv_font_montserrat_12, LV_PART_MAIN);
+
+    static const char *CN[3] = { "ESPRESSO DAWN (Blue -> Amber -> Gold)", "FIERY HEARTH (Red -> Orange -> White)", "WARM WHITE (2000K -> 4200K)" };
+    for (int i = 0; i < 3; i++) {
+        s_btn_hue_curves[i] = make_btn(card, CN[i], 314, 40, LM_CARD_ALT, LM_GOLD, LM_IVORY,
+                                       &lv_font_montserrat_12, on_hue_curve, (void *)(intptr_t)i);
+        lv_obj_set_pos(s_btn_hue_curves[i], i * 326, 178);
+    }
+
+    /* Brightness Min / Max Row */
+    lv_obj_t *b1 = make_btn(card, "MIN -", 88, 36, LM_CARD_ALT, LM_BORDER, LM_IVORY, &lv_font_montserrat_12, on_hue_bri, (void *)(intptr_t)-1);
+    lv_obj_set_pos(b1, 0, 232);
+    lv_obj_t *b2 = make_btn(card, "MIN +", 88, 36, LM_CARD_ALT, LM_GOLD, LM_GOLD, &lv_font_montserrat_12, on_hue_bri, (void *)(intptr_t)1);
+    lv_obj_set_pos(b2, 96, 232);
+
+    s_lbl_hue_bri = lv_label_create(card);
+    lv_obj_set_pos(s_lbl_hue_bri, 210, 240);
+    lv_obj_set_style_text_color(s_lbl_hue_bri, lv_color_hex(LM_GOLD), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_hue_bri, &lv_font_montserrat_16, LV_PART_MAIN);
+
+    lv_obj_t *b3 = make_btn(card, "MAX -", 88, 36, LM_CARD_ALT, LM_BORDER, LM_IVORY, &lv_font_montserrat_12, on_hue_bri, (void *)(intptr_t)-2);
+    lv_obj_set_pos(b3, 470, 232);
+    lv_obj_t *b4 = make_btn(card, "MAX +", 88, 36, LM_CARD_ALT, LM_GOLD, LM_GOLD, &lv_font_montserrat_12, on_hue_bri, (void *)(intptr_t)2);
+    lv_obj_set_pos(b4, 566, 232);
+
+    /* Active Light & Scanned Lights Grid */
+    s_lbl_hue_light = lv_label_create(card);
+    lv_obj_set_pos(s_lbl_hue_light, 0, 282);
+    lv_obj_set_style_text_color(s_lbl_hue_light, lv_color_hex(LM_IVORY), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_hue_light, &lv_font_montserrat_14, LV_PART_MAIN);
+
+    for (int i = 0; i < HUE_MAX_LIGHTS; i++) {
+        s_btn_hue_lights[i] = make_btn(card, "Light", 232, 38, LM_CARD_ALT, LM_BORDER, LM_IVORY,
+                                       &lv_font_montserrat_12, on_hue_pick_light, (void *)(intptr_t)i);
+        lv_obj_set_pos(s_btn_hue_lights[i], (i % 4) * 244, 308 + (i / 4) * 44);
+        lv_obj_add_flag(s_btn_hue_lights[i], LV_OBJ_FLAG_HIDDEN);
+    }
+
+    s_lbl_hue_status = lv_label_create(card);
+    lv_obj_set_pos(s_lbl_hue_status, 0, 410);
+    lv_obj_set_width(s_lbl_hue_status, 960);
+    lv_obj_set_style_text_color(s_lbl_hue_status, lv_color_hex(LM_EMERALD), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_hue_status, &lv_font_montserrat_14, LV_PART_MAIN);
+
+    s_kb_hue = lv_keyboard_create(card);
+    lv_obj_set_size(s_kb_hue, 974, 200);
+    lv_obj_align(s_kb_hue, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_add_flag(s_kb_hue, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(s_kb_hue, on_kb_hide, LV_EVENT_ALL, NULL);
+
+    refresh_hue_pane();
 }
 
 static void build_schedule_pane(lv_obj_t *pane)
@@ -1834,6 +2550,19 @@ static void build_schedule_pane(lv_obj_t *pane)
     refresh_schedule_editor();
 }
 
+static void on_toggle_guide_en(lv_event_t *e)
+{
+    (void)e;
+    s_hue.guide_enabled = !s_hue.guide_enabled;
+    wifi_manager_set_lm_hue_cfg(&s_hue);
+    update_guide_tab_visibility();
+    if (s_btn_guide_en) {
+        lv_label_set_text(lv_obj_get_child(s_btn_guide_en, 0), s_hue.guide_enabled ? "GUIDE: ON" : "GUIDE: OFF");
+        lv_obj_set_style_bg_color(s_btn_guide_en, lv_color_hex(s_hue.guide_enabled ? LM_EMERALD : LM_CARD_ALT), LV_PART_MAIN);
+        lv_obj_set_style_text_color(lv_obj_get_child(s_btn_guide_en, 0), lv_color_hex(s_hue.guide_enabled ? LM_BG : LM_IVORY), LV_PART_MAIN);
+    }
+}
+
 static void build_setup_pane(lv_obj_t *pane)
 {
     lv_obj_t *card = make_card(pane, 8, 4, 1008, 472);
@@ -1872,12 +2601,16 @@ static void build_setup_pane(lv_obj_t *pane)
     lv_textarea_set_placeholder_text(s_ta_tok, s_cfg.token[0] ? "(Token saved in NVS)" : "Leave empty for open LAN NAS bridge");
     lv_obj_add_event_cb(s_ta_tok, on_setup_ta_focus, LV_EVENT_FOCUSED, NULL);
 
-    lv_obj_t *bs = make_btn(card, LV_SYMBOL_OK " SAVE", 140, 42, LM_GOLD, LM_GOLD, LM_BG, &lv_font_montserrat_12, on_setup_save, NULL);
-    lv_obj_set_pos(bs, 494, 161);
-    lv_obj_t *bd = make_btn(card, LV_SYMBOL_REFRESH " DIAGNOSTICS", 168, 42, LM_CARD_ALT, LM_STEAM_COL, LM_STEAM_COL, &lv_font_montserrat_12, on_run_diag, NULL);
-    lv_obj_set_pos(bd, 646, 161);
-    lv_obj_t *br = make_btn(card, "RECONNECT", 148, 42, LM_CARD_ALT, LM_EMERALD, LM_EMERALD, &lv_font_montserrat_12, on_bridge_reconnect, NULL);
-    lv_obj_set_pos(br, 826, 161);
+    lv_obj_t *bs = make_btn(card, LV_SYMBOL_OK " SAVE", 118, 42, LM_GOLD, LM_GOLD, LM_BG, &lv_font_montserrat_12, on_setup_save, NULL);
+    lv_obj_set_pos(bs, 492, 161);
+    lv_obj_t *bd = make_btn(card, "DIAG", 86, 42, LM_CARD_ALT, LM_STEAM_COL, LM_STEAM_COL, &lv_font_montserrat_12, on_run_diag, NULL);
+    lv_obj_set_pos(bd, 618, 161);
+    lv_obj_t *br = make_btn(card, "RECONN", 96, 42, LM_CARD_ALT, LM_EMERALD, LM_EMERALD, &lv_font_montserrat_12, on_bridge_reconnect, NULL);
+    lv_obj_set_pos(br, 712, 161);
+    s_btn_guide_en = make_btn(card, s_hue.guide_enabled ? "GUIDE: ON" : "GUIDE: OFF", 156, 42,
+                              s_hue.guide_enabled ? LM_EMERALD : LM_CARD_ALT, LM_GOLD,
+                              s_hue.guide_enabled ? LM_BG : LM_IVORY, &lv_font_montserrat_12, on_toggle_guide_en, NULL);
+    lv_obj_set_pos(s_btn_guide_en, 816, 161);
 
     wifi_mgr_status_t ws = { 0 };
     wifi_manager_get_status(&ws);
@@ -1889,8 +2622,8 @@ static void build_setup_pane(lv_obj_t *pane)
     lv_obj_set_style_text_font(s_lbl_set_msg, &lv_font_montserrat_12, LV_PART_MAIN);
     char guide[192];
     snprintf(guide, sizeof(guide),
-             "Web Setup: http://%s/  |  Phone app stays connected safely (separate Cloud InstallationKey)",
-             ws.ip_str[0] ? ws.ip_str : "<ESP-IP>");
+             "Web Setup: http://%s/  |  Phone Barcode Scanner: http://%s/coffee-scan",
+             ws.ip_str[0] ? ws.ip_str : "<ESP-IP>", ws.ip_str[0] ? ws.ip_str : "<ESP-IP>");
     lv_label_set_text(s_lbl_set_msg, guide);
 
     /* Live Diagnostics Console Card */
@@ -1926,8 +2659,9 @@ static void build_setup_pane(lv_obj_t *pane)
 
 static void switch_tab(lm_tab_t t)
 {
+    if (t == LM_TAB_GUIDE && !s_hue.guide_enabled) t = LM_TAB_STATUS;
     s_tab = t;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < LM_TAB_COUNT; i++) {
         if (s_btn_tabs[i]) {
             bool act = (i == (int)t);
             lv_obj_set_style_bg_color(s_btn_tabs[i], lv_color_hex(act ? LM_GOLD : LM_CARD_ALT), LV_PART_MAIN);
@@ -1943,20 +2677,42 @@ static void switch_tab(lm_tab_t t)
     case LM_TAB_STATUS:   build_status_pane(s_pane_host); break;
     case LM_TAB_PRESETS:  build_presets_pane(s_pane_host); break;
     case LM_TAB_SCHEDULE: build_schedule_pane(s_pane_host); break;
+    case LM_TAB_GUIDE:    build_guide_pane(s_pane_host); break;
+    case LM_TAB_HUE:      build_hue_pane(s_pane_host); break;
     case LM_TAB_SETUP:    build_setup_pane(s_pane_host); break;
+    default: break;
     }
 }
 
-/* -------------------- Live Polling & Smooth UI Refresh -------------------- */
+/* -------------------- Live Polling, 25FPS Shot Timer, Barcode Auto-Apply & Hue Ramp -------------------- */
 
 static void lm_timer_cb(lv_timer_t *t)
 {
     (void)t;
     uint32_t now = now_ms();
 
-    /* Auto-poll machine status every 3s while app is active (respecting post-write holdoff) */
+    /* 1. Check if phone scanned a coffee bag barcode (/coffee-scan -> auto-apply preset!) */
+    uint8_t scan_pidx = 0;
+    char scan_bean[28] = "", scan_code[24] = "";
+    if (wifi_manager_pop_lm_scan(&scan_pidx, scan_bean, sizeof(scan_bean), scan_code, sizeof(scan_code))) {
+        if (scan_pidx < LM_PRESET_COUNT) {
+            s_active_preset = (int)scan_pidx;
+            lm_cmd_t c = { .type = LM_CMD_SETTINGS, .preset = s_presets[scan_pidx] };
+            dispatch_cmd(&c);
+            ensure_mux();
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            snprintf(s_st.status_msg, sizeof(s_st.status_msg),
+                     "SCANNED: %.24s -> %.18s (%.1f°C)!", scan_bean, s_presets[scan_pidx].name, s_presets[scan_pidx].coffee_target_c);
+            s_state_gen++;
+            xSemaphoreGive(s_mux);
+            if (s_lbl_scan_hint) lv_label_set_text(s_lbl_scan_hint, s_st.status_msg);
+        }
+    }
+
+    /* 2. Accelerated polling (500ms while shot is running, 3000ms idle) */
+    uint32_t poll_period = s_auto_brew_active ? 500U : 3000U;
     bool in_holdoff = (s_write_holdoff_until_ms > 0 && (int32_t)(now - s_write_holdoff_until_ms) < 0);
-    if (s_cfg.mode != 2 && wifi_manager_is_connected() && !s_net_busy && !in_holdoff && (now - s_last_poll_ms) >= 3000U) {
+    if (s_cfg.mode != 2 && wifi_manager_is_connected() && !s_net_busy && !in_holdoff && (now - s_last_poll_ms) >= poll_period) {
         s_last_poll_ms = now;
         lm_cmd_t c = { .type = LM_CMD_POLL };
         dispatch_cmd(&c);
@@ -1969,11 +2725,11 @@ static void lm_timer_cb(lv_timer_t *t)
         float tgt = s_st.power_on ? s_st.coffee_target_c : 28.0f;
         float diff = tgt - s_st.coffee_temp_c;
         if (fabsf(diff) > 0.05f) {
-            s_st.coffee_temp_c += diff * 0.12f;
+            s_st.coffee_temp_c += diff * 0.06f;
             s_state_gen++;
         }
         float stgt = (s_st.power_on && s_st.steam_on) ? (120.0f + (float)s_st.steam_level * 3.0f) : 28.0f;
-        s_st.steam_temp_c += (stgt - s_st.steam_temp_c) * 0.10f;
+        s_st.steam_temp_c += (stgt - s_st.steam_temp_c) * 0.05f;
     }
     lm_state_t st = s_st;
     lm_schedule_t sc = s_sched;
@@ -1982,9 +2738,28 @@ static void lm_timer_cb(lv_timer_t *t)
     snprintf(diag_copy, sizeof(diag_copy), "%s", s_diag.diag_report);
     xSemaphoreGive(s_mux);
 
-    /* Update live stopwatch */
+    /* 3. Buttery-smooth 25 FPS interpolated Shot Timer (live during auto brew or manual stopwatch!) */
+    if (st.brewing) {
+        if (!s_auto_brew_active) {
+            s_auto_brew_active = true;
+            uint32_t seed_ms = (st.shot_timer_s > 0.05f && st.shot_timer_s < 120.0f)
+                                   ? (uint32_t)(st.shot_timer_s * 1000.0f) : 0U;
+            s_auto_brew_start_ms = now - seed_ms;
+        }
+        s_last_shot_final_s = (float)(now - s_auto_brew_start_ms) / 1000.0f;
+        s_last_shot_hold_until_ms = now + 15000U;
+    } else if (s_auto_brew_active) {
+        s_auto_brew_active = false;
+        s_last_shot_hold_until_ms = now + 15000U;
+    }
+
     if (s_sw_running) s_sw_elapsed_s = (float)(now - s_sw_start_ms) / 1000.0f;
-    float disp_shot = st.brewing ? ((st.shot_timer_s > 0.1f) ? st.shot_timer_s : s_sw_elapsed_s) : s_sw_elapsed_s;
+
+    bool shot_active = s_auto_brew_active || s_sw_running;
+    float disp_shot = 0.0f;
+    if (s_auto_brew_active) disp_shot = s_last_shot_final_s;
+    else if (s_sw_running || s_sw_elapsed_s > 0.01f) disp_shot = s_sw_elapsed_s;
+    else if (s_last_shot_hold_until_ms > 0 && (int32_t)(now - s_last_shot_hold_until_ms) < 0) disp_shot = s_last_shot_final_s;
 
     /* Reset Backflush arming after 4s */
     if (s_bf_arm_ms > 0 && (now - s_bf_arm_ms) >= 4000U) {
@@ -1999,7 +2774,46 @@ static void lm_timer_cb(lv_timer_t *t)
     bool boiler_ready = st.power_on && (strcasecmp(st.boiler_status, "Ready") == 0 ||
                                         (st.boiler_status[0] == '\0' && fabsf(st.coffee_temp_c - st.coffee_target_c) <= 0.8f));
     bool boiler_heating = st.power_on && (strcasecmp(st.boiler_status, "HeatingUp") == 0 ||
-                                          (!boiler_ready && st.live_connected));
+                                          (!boiler_ready && (st.live_connected || s_cfg.mode == 2)));
+
+    /* 4. Philips Hue Automatic Thermal Ramp (slowly raises brightness & shifts color as boiler heats!) */
+    if (s_hue.enabled && s_hue.api_user[0] && s_hue.bridge_ip[0] && !s_hue_busy &&
+        (st.live_connected || s_cfg.mode == 2) && (now - s_hue_last_push_ms) >= 3500U) {
+        bool want_on = st.power_on || !s_hue.off_on_standby;
+        float prog = 0.0f;
+        if (st.power_on) {
+            if (boiler_ready) {
+                prog = 1.0f;
+                s_heat_start_ms = 0;
+            } else if (!st.temp_is_estimated) {
+                float denom = (st.coffee_target_c > 30.0f) ? (st.coffee_target_c - 25.0f) : 68.0f;
+                prog = (st.coffee_temp_c - 25.0f) / denom;
+            } else {
+                if (s_heat_start_ms == 0) s_heat_start_ms = now;
+                prog = (float)(now - s_heat_start_ms) / 420000.0f; /* smooth 7-min warm-up curve */
+                if (prog > 0.92f) prog = 0.92f;
+            }
+            if (prog < 0.0f) prog = 0.0f;
+            if (prog > 1.0f) prog = 1.0f;
+        } else {
+            s_heat_start_ms = 0;
+        }
+
+        if (s_hue_last_prog < 0.0f || want_on != s_hue_last_on || fabsf(prog - s_hue_last_prog) >= 0.03f) {
+            s_hue_last_push_ms = now;
+            s_hue_last_prog = prog;
+            s_hue_last_on = want_on;
+            hue_cmd_t hc = {
+                .op = HUE_OP_THERMAL,
+                .cfg = s_hue,
+                .turn_on = want_on,
+                .prog = prog,
+                .trans_ds = 25, /* 2.5s silky Hue bulb transition */
+            };
+            dispatch_hue(&hc);
+        }
+    }
+
     if (s_lbl_model) lv_label_set_text(s_lbl_model, st.model);
     if (s_lbl_state_pill && s_dot_state) {
         char sp[44];
@@ -2008,7 +2822,7 @@ static void lm_timer_cb(lv_timer_t *t)
             snprintf(sp, sizeof(sp), st.bridge_reachable ? "BRIDGE: NO CLOUD" : "OFFLINE");
             col = LM_ROSSO;
         } else if (st.brewing) {
-            snprintf(sp, sizeof(sp), "BREWING  %.1fs", disp_shot);
+            snprintf(sp, sizeof(sp), "BREWING %.2fs", disp_shot);
             col = LM_ROSSO;
         } else if (!st.power_on) {
             snprintf(sp, sizeof(sp), st.live_connected ? "STANDBY" : "DEMO • STANDBY");
@@ -2024,7 +2838,6 @@ static void lm_timer_cb(lv_timer_t *t)
         lv_obj_set_style_bg_color(s_dot_state, lv_color_hex(col), LV_PART_MAIN);
     }
 
-    /* Refresh diagnostics box on SETUP tab when state changes */
     if (s_tab == LM_TAB_SETUP) {
         if (gen != s_prev_gen && s_lbl_diag_box) {
             s_prev_gen = gen;
@@ -2032,20 +2845,28 @@ static void lm_timer_cb(lv_timer_t *t)
         }
         return;
     }
+    if (s_tab == LM_TAB_HUE) {
+        if (gen != s_prev_gen) {
+            s_prev_gen = gen;
+            refresh_hue_pane();
+        }
+        return;
+    }
 
     if (s_tab != LM_TAB_STATUS) return;
 
-    /* Live shot timer UI (updates every tick when active) */
+    /* Live 25 FPS Shot Timer UI (shows hundredths 00.00 s while active for crisp feedback!) */
     if (s_lbl_shot_s && s_bar_shot && s_lbl_shot_zone) {
         char sb[20];
-        snprintf(sb, sizeof(sb), "%04.1f s", disp_shot);
+        if (shot_active) snprintf(sb, sizeof(sb), "%05.2f s", disp_shot);
+        else snprintf(sb, sizeof(sb), "%04.1f s", disp_shot);
         lv_label_set_text(s_lbl_shot_s, sb);
         int bval = (int)(disp_shot * 10.0f);
         if (bval > 400) bval = 400;
         lv_bar_set_value(s_bar_shot, bval, LV_ANIM_OFF);
         uint32_t zc = LM_MUTED;
         const char *zt = "IDLE";
-        if (disp_shot > 0.1f && disp_shot < 8.0f) { zc = LM_STEAM_COL; zt = "PRE-INFUSION"; }
+        if (disp_shot > 0.05f && disp_shot < 8.0f) { zc = LM_STEAM_COL; zt = "PRE-INFUSION"; }
         else if (disp_shot >= 8.0f && disp_shot < 24.0f) { zc = LM_GOLD; zt = "EXTRACTING"; }
         else if (disp_shot >= 24.0f && disp_shot <= 33.0f) { zc = LM_EMERALD; zt = "SWEET SPOT"; }
         else if (disp_shot > 33.0f) { zc = LM_ROSSO; zt = "OVER-EXTRACT"; }
@@ -2199,7 +3020,11 @@ static void la_marzocco_open(lv_obj_t *parent)
     ensure_mux();
     init_styles();
     load_presets_and_schedule();
+    sync_presets_meta_to_web();
     wifi_manager_get_lm_cfg(&s_cfg);
+    wifi_manager_get_lm_hue_cfg(&s_hue);
+    s_hue_last_prog = -1.0f;
+    s_auto_brew_active = false;
 
     lv_obj_set_layout(parent, LV_LAYOUT_NONE);
     lv_obj_set_style_bg_color(parent, lv_color_hex(LM_BG), LV_PART_MAIN);
@@ -2237,13 +3062,14 @@ static void la_marzocco_open(lv_obj_t *parent)
     lv_obj_set_style_text_color(s_lbl_model, lv_color_hex(LM_GOLD), LV_PART_MAIN);
     lv_obj_set_style_text_font(s_lbl_model, &lv_font_montserrat_12, LV_PART_MAIN);
 
-    /* 4 Navigation Tabs */
-    static const char *TABS[4] = { "STATUS", "PRESETS", "SCHEDULE", "SETUP" };
-    for (int i = 0; i < 4; i++) {
-        s_btn_tabs[i] = make_btn(hdr, TABS[i], 96, 34, LM_CARD_ALT, LM_GOLD, LM_IVORY,
+    /* 6 Navigation Tabs (GUIDE tab can be deactivated cleanly in SETUP) */
+    static const char *TABS[LM_TAB_COUNT] = { "STATUS", "PRESETS", "SCHED", "GUIDE", "HUE", "SETUP" };
+    for (int i = 0; i < LM_TAB_COUNT; i++) {
+        s_btn_tabs[i] = make_btn(hdr, TABS[i], 82, 34, LM_CARD_ALT, LM_GOLD, LM_IVORY,
                                  &lv_font_montserrat_12, on_tab_click, (void *)(intptr_t)i);
-        lv_obj_set_pos(s_btn_tabs[i], 216 + i * 104, 2);
+        lv_obj_set_pos(s_btn_tabs[i], 196 + i * 86, 2);
     }
+    update_guide_tab_visibility();
 
     /* Right Live Machine Status Pill */
     lv_obj_t *pill = lv_obj_create(hdr);
@@ -2280,7 +3106,7 @@ static void la_marzocco_open(lv_obj_t *parent)
 
     s_last_poll_ms = 0;
     switch_tab(LM_TAB_STATUS);
-    s_timer = lv_timer_create(lm_timer_cb, 100, NULL);
+    s_timer = lv_timer_create(lm_timer_cb, 40, NULL); /* 25 FPS smooth shot timer */
 }
 
 static void la_marzocco_close(void)
@@ -2289,6 +3115,10 @@ static void la_marzocco_close(void)
     s_pane_host = s_dot_state = s_lbl_state_pill = s_lbl_model = NULL;
     memset(s_btn_tabs, 0, sizeof(s_btn_tabs));
     clear_pane_ptrs();
+    if (s_guide_fb) {
+        free(s_guide_fb);
+        s_guide_fb = NULL;
+    }
 }
 
 static const app_desc_t s_desc = {

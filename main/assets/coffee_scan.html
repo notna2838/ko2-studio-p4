@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>La Marzocco // Coffee Barcode Scanner</title>
+<style>
+  :root {
+    --bg:#0d0b0a; --card:#181412; --alt:#231d1a; --bd:#3a2f28;
+    --gold:#d4a359; --rosso:#c83228; --ok:#2ecc71; --txt:#f5efe6; --mut:#9c8e82;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:var(--bg); color:var(--txt); padding:14px; }
+  .hdr { display:flex; align-items:center; gap:12px; margin-bottom:14px; }
+  .badge { background:var(--rosso); border:1px solid var(--gold); color:var(--txt); font-weight:800; padding:8px 11px; border-radius:9px; letter-spacing:1px; }
+  h1 { margin:0; font-size:18px; letter-spacing:.5px; }
+  .sub { color:var(--gold); font-size:12px; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:14px; margin-bottom:12px; }
+  .btn { width:100%; border:none; border-radius:11px; padding:14px 16px; font-size:15px; font-weight:700; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:8px; }
+  .btn-gold { background:var(--gold); color:#0d0b0a; }
+  .btn-alt { background:var(--alt); color:var(--txt); border:1px solid var(--bd); }
+  .btn-ok { background:var(--ok); color:#0d0b0a; }
+  .btn-sm { padding:8px 12px; font-size:13px; width:auto; border-radius:8px; }
+  .btn-del { background:#2a1716; color:#ff7675; border:1px solid #592624; }
+  .row { display:flex; gap:8px; align-items:center; }
+  input, select { width:100%; background:var(--bg); color:var(--txt); border:1px solid var(--bd); border-radius:9px; padding:11px 12px; font-size:15px; }
+  label { display:block; font-size:12px; color:var(--mut); margin:8px 0 4px; text-transform:uppercase; letter-spacing:.6px; }
+  .toast { padding:11px 13px; border-radius:10px; font-size:13px; margin-top:10px; display:none; }
+  .toast.ok { display:block; background:#14291d; border:1px solid var(--ok); color:#a7f3c8; }
+  .toast.warn { display:block; background:#2b1e12; border:1px solid var(--gold); color:#f6d9a6; }
+  .toast.err { display:block; background:#2e1414; border:1px solid var(--rosso); color:#ffb3ae; }
+  video { width:100%; border-radius:10px; border:1px solid var(--gold); display:none; margin-top:10px; max-height:240px; object-fit:cover; }
+  .item { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:10px 0; border-bottom:1px solid #261f1b; }
+  .item:last-child { border-bottom:none; }
+  .code { font-family:ui-monospace,Consolas,monospace; font-size:12px; color:var(--gold); }
+  .bean { font-weight:700; font-size:14px; }
+  .preset { font-size:12px; color:var(--mut); }
+  .chk { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--mut); margin-top:10px; }
+  .chk input { width:auto; }
+</style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="badge">LM</div>
+    <div>
+      <h1>COFFEE BARCODE SCANNER</h1>
+      <div class="sub">La Marzocco Espresso Atelier &bull; ESP32-P4</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <input id="camFile" type="file" accept="image/*" capture="environment" style="display:none">
+    <button class="btn btn-gold" onclick="document.getElementById('camFile').click()">&#128247; SNAP COFFEE BAG BARCODE</button>
+    <div class="row" style="margin-top:8px">
+      <button class="btn btn-alt" style="flex:1" onclick="startLive()">&#9654; Live Camera</button>
+      <a href="/" class="btn btn-alt" style="flex:1;text-decoration:none">&#8962; Studio</a>
+    </div>
+    <video id="vid" playsinline muted></video>
+    <label>Barcode (Auto-filled or Type EAN-13 / UPC)</label>
+    <div class="row">
+      <input id="codeIn" placeholder="e.g. 4260123456789" inputmode="numeric">
+      <button class="btn btn-alt btn-sm" onclick="lookupCode(document.getElementById('codeIn').value.trim())">Check</button>
+    </div>
+    <label class="chk"><input type="checkbox" id="autoApply" checked> Auto-apply preset to La Marzocco when known bag is scanned</label>
+    <div id="toast" class="toast"></div>
+  </div>
+
+  <div class="card" id="mapCard">
+    <div style="font-size:13px;color:var(--gold);font-weight:700;letter-spacing:.6px">MAP BARCODE TO LA MARZOCCO PRESET</div>
+    <label>Coffee / Roaster Name</label>
+    <input id="beanIn" placeholder="e.g. La Cabra Ethiopia / Hausbrandt">
+    <label>Target Espresso Preset</label>
+    <select id="presetSel"></select>
+    <div class="row" style="margin-top:12px">
+      <button class="btn btn-ok" onclick="saveMapping(true)">&#10004; Save &amp; Apply Now</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="font-size:13px;color:var(--gold);font-weight:700;letter-spacing:.6px;margin-bottom:6px">SAVED COFFEE BAGS</div>
+    <div id="list"><div class="preset">Loading mappings...</div></div>
+  </div>
+
+<canvas id="work" style="display:none"></canvas>
+<script>
+let DATA = { presets: [], barcodes: [] };
+let liveStream = null, liveTimer = null;
+
+function toast(msg, cls='ok'){
+  const el = document.getElementById('toast');
+  el.className = 'toast ' + cls;
+  el.textContent = msg;
+}
+
+async function refresh(){
+  try {
+    const r = await fetch('/api/lm-barcodes');
+    DATA = await r.json();
+    const sel = document.getElementById('presetSel');
+    const cur = sel.value;
+    sel.innerHTML = '';
+    (DATA.presets || []).forEach((p, idx) => {
+      const o = document.createElement('option');
+      o.value = idx;
+      o.textContent = `${idx+1}. ${p.name} (${Number(p.temp).toFixed(1)}°C | STM:${p.steam||'OFF'})`;
+      sel.appendChild(o);
+    });
+    if (cur !== '') sel.value = cur;
+
+    const list = document.getElementById('list');
+    if (!DATA.barcodes || !DATA.barcodes.length){
+      list.innerHTML = '<div class="preset">No coffee bags mapped yet. Snap a bag barcode above!</div>';
+      return;
+    }
+    list.innerHTML = '';
+    DATA.barcodes.forEach(b => {
+      const p = (DATA.presets && DATA.presets[b.preset]) ? DATA.presets[b.preset] : {name:'Preset '+(b.preset+1), temp:93.5};
+      const d = document.createElement('div');
+      d.className = 'item';
+      d.innerHTML = `<div><div class="bean">${esc(b.bean)}</div><div class="code">${esc(b.code)}</div><div class="preset">&rarr; ${esc(p.name)} (${Number(p.temp).toFixed(1)}&deg;C)</div></div>` +
+        `<div class="row"><button class="btn btn-gold btn-sm" onclick="applyPreset(${b.preset},'${escJs(b.bean)}','${escJs(b.code)}')">Brew</button>` +
+        `<button class="btn btn-del btn-sm" onclick="delCode('${escJs(b.code)}')">&times;</button></div>`;
+      list.appendChild(d);
+    });
+  } catch(e){ toast('Failed to reach ESP32: ' + e, 'err'); }
+}
+
+function esc(s){ return String(s||'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function escJs(s){ return String(s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'"); }
+
+async function applyPreset(idx, bean, code){
+  try {
+    const r = await fetch('/api/lm-scan-apply', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ preset: idx, bean: bean || '', code: code || '' })
+    });
+    const txt = await r.text();
+    if (r.ok) toast('Sent to La Marzocco: ' + (bean || ('Preset ' + (idx+1))) + '!', 'ok');
+    else toast('Apply failed: ' + txt, 'err');
+  } catch(e){ toast('Network error: ' + e, 'err'); }
+}
+
+async function lookupCode(code){
+  if (!code) return;
+  document.getElementById('codeIn').value = code;
+  const hit = (DATA.barcodes || []).find(b => b.code === code);
+  if (hit){
+    document.getElementById('beanIn').value = hit.bean;
+    document.getElementById('presetSel').value = hit.preset;
+    const p = DATA.presets[hit.preset];
+    toast(`Matched "${hit.bean}" -> ${p ? p.name : 'Preset'}!`, 'ok');
+    if (document.getElementById('autoApply').checked) await applyPreset(hit.preset, hit.bean, hit.code);
+  } else {
+    toast(`New barcode ${code} — pick a preset below and tap Save & Apply!`, 'warn');
+    document.getElementById('beanIn').focus();
+  }
+}
+
+async function saveMapping(andApply){
+  const code = document.getElementById('codeIn').value.trim();
+  const bean = document.getElementById('beanIn').value.trim() || ('Coffee ' + code.slice(-4));
+  const preset = parseInt(document.getElementById('presetSel').value, 10) || 0;
+  if (!code){ toast('Scan or enter a barcode first!', 'err'); return; }
+  try {
+    const r = await fetch('/api/lm-barcodes', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ code, bean, preset })
+    });
+    if (!r.ok){ toast('Save failed: ' + await r.text(), 'err'); return; }
+    await refresh();
+    if (andApply) await applyPreset(preset, bean, code);
+    else toast(`Saved mapping ${code} -> ${bean}`, 'ok');
+  } catch(e){ toast('Save error: ' + e, 'err'); }
+}
+
+async function delCode(code){
+  await fetch('/api/lm-barcodes', {
+    method:'DELETE', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ code })
+  });
+  refresh();
+}
+
+/* Pure-JS EAN-13 / UPC-A scanline fallback decoder (works on iOS Safari over plain HTTP!) */
+const L_PAT = ['0001101','0011001','0010011','0111101','0100011','0110001','0101111','0111011','0110111','0001011'];
+const G_PAT = ['0100111','0110011','0011011','0100001','0011101','0111001','0000101','0010001','0001001','0010111'];
+const R_PAT = ['1110010','1100110','1101100','1000010','1011100','1001110','1010000','1000100','1001000','1110100'];
+const FIRST = ['LLLLLL','LLGLGG','LLGGLG','LLGGGL','LGLLGG','LGGLLG','LGGGLL','LGLGLG','LGLGGL','LGGLGL'];
+
+function decodeEan13Line(gray, w){
+  let min=255, max=0;
+  for(let i=0;i<w;i++){ if(gray[i]<min)min=gray[i]; if(gray[i]>max)max=gray[i]; }
+  if (max - min < 35) return null;
+  const thr = (min + max) * 0.5;
+  const runs = [];
+  let cur = gray[0] < thr ? 1 : 0, len = 1;
+  for(let i=1;i<w;i++){
+    const b = gray[i] < thr ? 1 : 0;
+    if (b === cur) len++; else { runs.push({b, len}); cur = b; len = 1; }
+  }
+  runs.push({b:cur, len});
+  for(let s=0; s <= runs.length - 59; s++){
+    if (runs[s].b !== 1) continue;
+    const mod = (runs[s].len + runs[s+1].len + runs[s+2].len) / 3;
+    if (mod < 1.2) continue;
+    if (Math.abs(runs[s].len - mod) > mod*0.65 || Math.abs(runs[s+1].len - mod) > mod*0.65 || Math.abs(runs[s+2].len - mod) > mod*0.65) continue;
+    let totalW = 0;
+    for(let k=0;k<59;k++) totalW += runs[s+k].len;
+    const u = totalW / 95;
+    if (Math.abs(u - mod) > mod*0.45) continue;
+    let bits = '';
+    for(let k=0;k<59;k++){
+      let n = Math.max(1, Math.min(4, Math.round(runs[s+k].len / u)));
+      bits += (runs[s+k].b ? '1' : '0').repeat(n);
+    }
+    if (bits.length !== 95) continue;
+    if (bits.slice(0,3)!=='101' || bits.slice(45,50)!=='01010' || bits.slice(92,95)!=='101') continue;
+    let parity='', digits='';
+    let ok = true;
+    for(let d=0; d<6; d++){
+      const seg = bits.slice(3 + d*7, 10 + d*7);
+      let idx = L_PAT.indexOf(seg);
+      if (idx >= 0){ parity += 'L'; digits += idx; }
+      else { idx = G_PAT.indexOf(seg); if (idx >= 0){ parity += 'G'; digits += idx; } else { ok=false; break; } }
+    }
+    if (!ok) continue;
+    const f = FIRST.indexOf(parity);
+    if (f < 0) continue;
+    for(let d=0; d<6; d++){
+      const seg = bits.slice(50 + d*7, 57 + d*7);
+      const idx = R_PAT.indexOf(seg);
+      if (idx < 0){ ok=false; break; }
+      digits += idx;
+    }
+    if (!ok) continue;
+    const full = String(f) + digits;
+    let sum = 0;
+    for(let i=0;i<12;i++) sum += parseInt(full[i],10) * (i%2 ? 3 : 1);
+    if ((10 - (sum % 10)) % 10 === parseInt(full[12],10)) return full;
+  }
+  return null;
+}
+
+function decodeCanvasFallback(canvas){
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const w = canvas.width, h = canvas.height;
+  const img = ctx.getImageData(0, 0, w, h).data;
+  const gray = new Uint8Array(w);
+  for(let r=0; r<24; r++){
+    const y = Math.floor(h * (0.15 + 0.70 * (r / 23)));
+    const off = y * w * 4;
+    for(let x=0; x<w; x++) gray[x] = (img[off + x*4]*77 + img[off + x*4+1]*150 + img[off + x*4+2]*29) >> 8;
+    const hit = decodeEan13Line(gray, w);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function decodeImageSource(src, w, h){
+  if ('BarcodeDetector' in window){
+    try {
+      const det = new BarcodeDetector({ formats:['ean_13','ean_8','upc_a','upc_e','code_128','qr_code'] });
+      const res = await det.detect(src);
+      if (res && res.length && res[0].rawValue) return res[0].rawValue;
+    } catch(e){}
+  }
+  const c = document.getElementById('work');
+  const scale = Math.min(1, 1000 / Math.max(w, h));
+  c.width = Math.max(1, Math.round(w * scale));
+  c.height = Math.max(1, Math.round(h * scale));
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return decodeCanvasFallback(c);
+}
+
+document.getElementById('camFile').addEventListener('change', async (ev) => {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) return;
+  toast('Decoding coffee bag barcode...', 'warn');
+  const img = new Image();
+  img.onload = async () => {
+    const code = await decodeImageSource(img, img.naturalWidth, img.naturalHeight);
+    URL.revokeObjectURL(img.src);
+    if (code) await lookupCode(code);
+    else toast('Could not read barcode — hold closer & well-lit, or type EAN digits.', 'err');
+  };
+  img.src = URL.createObjectURL(f);
+  ev.target.value = '';
+});
+
+async function startLive(){
+  const vid = document.getElementById('vid');
+  if (liveStream){
+    liveStream.getTracks().forEach(t => t.stop());
+    liveStream = null; clearInterval(liveTimer); vid.style.display='none'; return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    toast('Live stream needs HTTPS — use "Snap Coffee Bag Barcode" above (works over LAN HTTP!).', 'warn');
+    return;
+  }
+  try {
+    liveStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    vid.srcObject = liveStream; vid.style.display='block'; await vid.play();
+    toast('Point camera at coffee bag barcode...', 'warn');
+    liveTimer = setInterval(async () => {
+      if (!vid.videoWidth) return;
+      const code = await decodeImageSource(vid, vid.videoWidth, vid.videoHeight);
+      if (code){
+        liveStream.getTracks().forEach(t => t.stop());
+        liveStream = null; clearInterval(liveTimer); vid.style.display='none';
+        await lookupCode(code);
+      }
+    }, 350);
+  } catch(e){
+    toast('Live camera blocked on HTTP — tap "Snap Coffee Bag Barcode" above!', 'warn');
+  }
+}
+
+refresh();
+</script>
+</body>
+</html>

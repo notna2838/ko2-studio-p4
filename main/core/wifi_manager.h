@@ -67,6 +67,42 @@ typedef struct {
 void wifi_manager_get_lm_cfg(lm_cfg_t *out);
 esp_err_t wifi_manager_set_lm_cfg(const lm_cfg_t *cfg);
 
+#define LM_MAX_BARCODES     24
+#define LM_PRESET_META_MAX  6
+
+typedef struct {
+    bool enabled;
+    char bridge_ip[40];       /* Philips Hue Bridge IP, e.g. 192.168.178.50 */
+    char api_user[64];        /* Paired Hue API username */
+    uint8_t light_id;         /* Hue light number (1..64) */
+    char light_name[32];      /* Friendly light name */
+    uint8_t curve;            /* 0=Espresso Dawn, 1=Fiery Hearth, 2=Warm White CT */
+    uint8_t min_bri;          /* 1..254 */
+    uint8_t max_bri;          /* 1..254 */
+    bool off_on_standby;      /* Turn light off when machine is in Standby */
+    bool guide_enabled;       /* Show/hide illustrated Barista Workflow Guide tab */
+} lm_hue_cfg_t;
+
+typedef struct {
+    char code[24];
+    char bean[28];
+    uint8_t preset_idx;       /* 0..5 */
+} lm_barcode_t;
+
+typedef struct {
+    char name[28];
+    float coffee_target_c;
+    uint8_t steam_level;
+} lm_preset_meta_t;
+
+void wifi_manager_get_lm_hue_cfg(lm_hue_cfg_t *out);
+esp_err_t wifi_manager_set_lm_hue_cfg(const lm_hue_cfg_t *cfg);
+size_t wifi_manager_get_lm_barcodes(lm_barcode_t *out, size_t max_items);
+esp_err_t wifi_manager_upsert_lm_barcode(const lm_barcode_t *item);
+esp_err_t wifi_manager_delete_lm_barcode(const char *code);
+void wifi_manager_set_lm_presets_meta(const lm_preset_meta_t *meta, size_t count);
+bool wifi_manager_pop_lm_scan(uint8_t *out_preset_idx, char *out_bean, size_t bean_len, char *out_code, size_t code_len);
+
 #ifdef __cplusplus
 }
 #endif
